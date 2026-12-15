@@ -1610,7 +1610,7 @@ mod tests {
 
         let r1 = EnvProvisioner::provision(&reg, &target, &b1).unwrap();
         assert!(!r1.skipped_unchanged);
-        assert!(!r1.modified_paths.is_empty());
+        assert_ne!(r1.modified_paths.len(), 0);
         assert_eq!(
             EnvProvisioner::check_provision(&reg, &target, &b1).unwrap(),
             ProvisionStatus::Ready
@@ -1618,7 +1618,7 @@ mod tests {
 
         let r2 = EnvProvisioner::provision(&reg, &target, &b1).unwrap();
         assert!(r2.skipped_unchanged);
-        assert!(r2.modified_paths.is_empty());
+        assert_eq!(r2.modified_paths.len(), 0);
 
         // External removal of skill file marks status Outdated.
         let sk1_md = home
@@ -1655,7 +1655,7 @@ mod tests {
         assert!(val["mcpServers"]["app__s1"].is_object());
 
         let unprov = EnvProvisioner::unprovision(&reg, &target, "app").unwrap();
-        assert!(!unprov.removed_paths.is_empty());
+        assert_ne!(unprov.removed_paths.len(), 0);
         assert_eq!(
             EnvProvisioner::check_provision(&reg, &target, &b2).unwrap(),
             ProvisionStatus::Missing
@@ -1721,7 +1721,7 @@ mod tests {
             ProvisionTarget::cli("goose").with_home_override(home.path());
         let goose_receipt =
             EnvProvisioner::provision(&reg, &goose_target, &bundle).unwrap();
-        assert!(!goose_receipt.warnings.is_empty());
+        assert_ne!(goose_receipt.warnings.len(), 0);
         assert!(
             home.path()
                 .join(".goose/skills/ns-audit/SKILL.md")

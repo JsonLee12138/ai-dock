@@ -82,7 +82,7 @@ async fn standard_json_targets_preserve_user_entries_and_reconcile_updates() {
 
     let r1 = dock.provision(&target, &bundle_v1).await.unwrap();
     assert!(!r1.skipped_unchanged);
-    assert!(!r1.modified_paths.is_empty());
+    assert_ne!(r1.modified_paths.len(), 0);
 
     assert_eq!(
         dock.check_provision(&target, &bundle_v1).await.unwrap(),
@@ -120,8 +120,8 @@ async fn standard_json_targets_preserve_user_entries_and_reconcile_updates() {
     // Idempotent second call skips disk writes.
     let r2 = dock.provision(&target, &bundle_v1).await.unwrap();
     assert!(r2.skipped_unchanged);
-    assert!(r2.modified_paths.is_empty());
-    assert!(r2.removed_paths.is_empty());
+    assert_eq!(r2.modified_paths.len(), 0);
+    assert_eq!(r2.removed_paths.len(), 0);
 
     // Update bundle: remove `my-app-remote` and replace skill with inline skill.
     let bundle_v2 = ProvisionBundle::new("my-app")
@@ -171,7 +171,7 @@ async fn standard_json_targets_preserve_user_entries_and_reconcile_updates() {
 
     // Unprovision removes only `my-app` artifacts.
     let unprov = dock.unprovision(&target, "my-app").await.unwrap();
-    assert!(!unprov.removed_paths.is_empty());
+    assert_ne!(unprov.removed_paths.len(), 0);
     assert_eq!(
         dock.check_provision(&target, &bundle_v2).await.unwrap(),
         ProvisionStatus::Missing
@@ -339,7 +339,7 @@ async fn opencode_shared_agents_and_project_agents_lifecycle() {
     let shared_target =
         ProvisionTarget::shared_agents().with_home_override(home.path());
     let shared_receipt = dock.provision(&shared_target, &bundle).await.unwrap();
-    assert!(!shared_receipt.warnings.is_empty());
+    assert_ne!(shared_receipt.warnings.len(), 0);
     assert!(
         home.path()
             .join(".agents")

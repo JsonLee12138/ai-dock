@@ -3038,7 +3038,7 @@ mod runtime {
                 &mut http_warnings,
             )
             .unwrap();
-            assert!(converted.servers.is_empty());
+            assert_eq!(converted.servers.len(), 0);
             assert_eq!(converted.skipped_http, vec!["remote".to_owned()]);
             assert_eq!(http_warnings.len(), 1);
             assert!(matches!(
@@ -3206,7 +3206,7 @@ mod runtime {
             )
             .unwrap();
             assert_eq!(spaced.program, spaced_bin);
-            assert!(spaced.primary_args.is_empty());
+            assert_eq!(spaced.primary_args.len(), 0);
         }
     }
 }

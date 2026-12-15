@@ -616,7 +616,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(cancelled.is_empty());
+        assert_eq!(cancelled.len(), 0);
 
         let env = isolated_env(dir.path());
         let runner = MockRunner {

@@ -6,7 +6,6 @@ rust-version = "1.95"
 authors = ["Json Lee <lijunsong2@gmail.com>"]
 license = "MIT"
 description = "Unified Rust AI runtime dock converging ADK, ACP, and headless CLI agents with isolated task dispatch, local tool detection, and MCP/Skills provisioning."
-homepage = "https://github.com/JsonLee12138/ai-dock"
 repository = "https://github.com/JsonLee12138/ai-dock"
 documentation = "https://docs.rs/ai-dock"
 readme = "README.md"

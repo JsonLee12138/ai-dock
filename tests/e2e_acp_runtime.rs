@@ -319,7 +319,7 @@ fn run_mock_acp_server() -> ! {
                     &out,
                     "session/update",
                     &SessionNotification::new(
-                        sid.clone(),
+                        sid,
                         SessionUpdate::AgentMessageChunk(ContentChunk::new(
                             ContentBlock::Text(TextContent::new(reply)),
                         )),
@@ -587,7 +587,7 @@ async fn test_permission_policies_and_capabilities(
         )
         .await
         .expect("BestEffort ACP");
-    assert!(!best_res.warnings.is_empty());
+    assert_ne!(best_res.warnings.len(), 0);
 }
 
 async fn test_cancel_discover_and_benchmark(

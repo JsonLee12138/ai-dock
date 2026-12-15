@@ -1079,7 +1079,7 @@ async fn adk_without_adk_mcp_gates_mcp_servers_by_capability_policy() {
         )
         .await
         .expect("BestEffort should warn when adk-mcp disabled");
-    assert!(!best_res.warnings.is_empty());
+    assert_ne!(best_res.warnings.len(), 0);
 }
 
 #[cfg(feature = "adk-mcp")]

@@ -214,8 +214,8 @@ fn empty_registry_and_replacement_override_work() {
         .build();
 
     assert_eq!(reg.api_presets().len(), 1);
-    assert!(reg.cli_specs().is_empty());
-    assert!(reg.acp_specs().is_empty());
+    assert_eq!(reg.cli_specs().len(), 0);
+    assert_eq!(reg.acp_specs().len(), 0);
     let alpha = reg.api_preset("alpha").unwrap();
     assert_eq!(alpha.meta().display_name, "Alpha v2");
     assert_eq!(alpha.meta().protocol, ApiProtocol::Anthropic);
