@@ -2798,7 +2798,7 @@ mod runtime {
 
         fn empty_env(dir: &TempDir) -> ProcessEnv {
             ProcessEnv {
-                os: HostOs::Linux,
+                os: HostOs::current(),
                 home: Some(dir.path().to_path_buf()),
                 path: OsString::from(dir.path()),
                 local_app_data: None,
