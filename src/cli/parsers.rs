@@ -13,7 +13,8 @@ use serde_json::Value;
 
 use crate::registry::CliOutputFormat;
 use crate::text::{
-    clean_terminal_line, extract_json_block, strip_thinking_from_text,
+    clean_terminal_line, clean_terminal_text, extract_json_block,
+    strip_thinking_from_text,
 };
 use crate::types::DiscoveredModel;
 
@@ -40,7 +41,8 @@ pub fn parse_cli_output(
 }
 
 fn parse_plain_text(raw: &str) -> ParsedCliOutput {
-    let (text, reasoning) = strip_thinking_from_text(raw);
+    let cleaned = clean_terminal_text(raw);
+    let (text, reasoning) = strip_thinking_from_text(&cleaned);
     ParsedCliOutput {
         text,
         reasoning,

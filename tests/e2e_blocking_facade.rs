@@ -6,7 +6,7 @@ mod common;
 
 use ai_dock::{
     AiRegistry, BlockingAiDock, DetectOptions, InstallStatus, McpServerSpec,
-    ProvisionBundle, ProvisionStatus, ProvisionTarget, SkillSpec,
+    ProbeOptions, ProvisionBundle, ProvisionStatus, ProvisionTarget, SkillSpec,
 };
 use tempfile::TempDir;
 
@@ -144,6 +144,15 @@ async fn blocking_facade_works_inside_active_tokio_runtime_without_deadlock() {
         );
         assert_eq!(speeds.len(), 2);
         assert!(speeds.iter().all(|s| s.ok));
+
+        let conn = dock
+            .test_connection_with_options(&profile, ProbeOptions::default())
+            .expect("blocking test_connection_with_options");
+        assert!(conn.ok);
+        let disc = dock
+            .discover_models_with_options(&profile, ProbeOptions::default())
+            .expect("blocking discover_models_with_options");
+        assert!(disc.note.is_some());
     }
 }
 

@@ -690,6 +690,8 @@ pub struct TaskDispatch {
     pub timeout: Duration,
     /// Maximum agent reasoning/tool-use iterations (defaults to 8).
     pub max_iterations: u32,
+    /// Optional maximum output tokens requested from the model.
+    pub max_output_tokens: Option<u32>,
     /// Optional cooperative cancellation token.
     pub cancel: Option<CancelToken>,
     /// Optional streaming event callback.
@@ -714,6 +716,7 @@ impl fmt::Debug for TaskDispatch {
             .field("working_dir", &self.working_dir)
             .field("timeout", &self.timeout)
             .field("max_iterations", &self.max_iterations)
+            .field("max_output_tokens", &self.max_output_tokens)
             .field("cancel", &self.cancel)
             .field("on_event", &self.on_event.as_ref().map(|_| "<callback>"))
             .finish()
@@ -742,6 +745,7 @@ impl TaskDispatch {
             working_dir: None,
             timeout: Duration::from_mins(3),
             max_iterations: 8,
+            max_output_tokens: None,
             cancel: None,
             on_event: None,
         }
@@ -844,6 +848,16 @@ impl TaskDispatch {
         self
     }
 
+    /// Sets the maximum output tokens requested from the model.
+    #[must_use]
+    pub const fn with_max_output_tokens(
+        mut self,
+        max_output_tokens: u32,
+    ) -> Self {
+        self.max_output_tokens = Some(max_output_tokens);
+        self
+    }
+
     /// Attaches a cooperative cancellation token.
     #[must_use]
     pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
@@ -908,6 +922,26 @@ pub enum AiEvent {
     },
 }
 
+/// Token usage metrics reported by an LLM runtime.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize,
+)]
+pub struct TokenUsage {
+    /// Prompt / input tokens consumed.
+    pub prompt_tokens: u64,
+    /// Completion / output tokens generated.
+    pub completion_tokens: u64,
+    /// Total tokens consumed (`prompt_tokens + completion_tokens` when
+    /// upstream omits an explicit total).
+    pub total_tokens: u64,
+    /// Cached input tokens read from prompt cache, when reported.
+    pub cache_read_tokens: Option<u64>,
+    /// Tokens written into prompt cache, when reported.
+    pub cache_creation_tokens: Option<u64>,
+    /// Reasoning / thinking tokens billed as output, when reported.
+    pub thinking_tokens: Option<u64>,
+}
+
 /// Final output returned from [`crate::AiDock::dispatch`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskResult {
@@ -927,6 +961,68 @@ pub struct TaskResult {
     /// Canonical termination reason from the underlying model when available
     /// (`"stop"`, `"max_tokens"`, `"safety"`, `"recitation"`, or `"other"`).
     pub finish_reason: Option<String>,
+    /// Aggregated token usage across all LLM turns, when available.
+    pub usage: Option<TokenUsage>,
+    /// End-to-end dispatch latency in milliseconds.
+    pub latency_ms: u64,
+}
+
+/// Options controlling connection probes, model discovery, and ACP auth RPCs.
+#[derive(Clone, Debug, Default)]
+pub struct ProbeOptions {
+    /// Optional timeout override for the probe or authentication operation.
+    pub timeout: Option<Duration>,
+    /// Optional cooperative cancellation token.
+    pub cancel: Option<CancelToken>,
+}
+
+impl ProbeOptions {
+    /// Sets the timeout override.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// Attaches a cooperative cancellation token.
+    #[must_use]
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+}
+
+/// Agent-handled authentication method advertised during ACP `initialize`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpAuthMethod {
+    /// Method identifier passed to `authenticate`.
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Optional description of the authentication flow.
+    pub description: Option<String>,
+}
+
+/// Authentication status returned by [`crate::AiDock::probe_acp_auth`] and
+/// [`crate::AiDock::authenticate_acp`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AcpAuthStatus {
+    /// Whether the ACP `initialize` handshake succeeded.
+    pub handshake_ok: bool,
+    /// Whether creating a session succeeded without authentication errors.
+    pub authenticated: bool,
+    /// Agent display name reported during `initialize`.
+    pub agent_name: String,
+    /// Agent version reported during `initialize`, if available.
+    pub agent_version: Option<String>,
+    /// Negotiated ACP protocol version string.
+    pub protocol_version: String,
+    /// Resolved executable path.
+    pub endpoint: String,
+    /// Agent-supported interactive authentication methods (excluding terminal).
+    pub auth_methods: Vec<AcpAuthMethod>,
+    /// Optional diagnostic detail when unauthenticated or partially initialized.
+    pub detail: Option<String>,
 }
 
 /// Outcome of [`crate::AiDock::test_connection`].

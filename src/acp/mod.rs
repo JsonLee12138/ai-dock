@@ -19,21 +19,22 @@ mod runtime {
     use agent_client_protocol::schema::ProtocolVersion;
     use agent_client_protocol::util::MatchDispatch;
     use agent_client_protocol::v1::schema::{
-        CancelNotification, ContentBlock, ContentChunk, EnvVariable,
-        HttpHeader, Implementation, InitializeRequest, InitializeResponse,
-        McpServer, McpServerHttp, McpServerStdio, NewSessionRequest,
-        NewSessionResponse, PermissionOption, PermissionOptionKind,
-        RequestPermissionOutcome, RequestPermissionRequest,
-        RequestPermissionResponse, SelectedPermissionOutcome,
-        SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory,
-        SessionConfigOptionValue, SessionConfigSelectOptions,
-        SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-        StopReason, TextContent, ToolCallStatus as AcpToolCallStatus, ToolKind,
+        AuthMethod, AuthMethodId, AuthenticateRequest, CancelNotification,
+        ContentBlock, ContentChunk, EnvVariable, HttpHeader, Implementation,
+        InitializeRequest, InitializeResponse, McpServer, McpServerHttp,
+        McpServerStdio, NewSessionRequest, NewSessionResponse,
+        PermissionOption, PermissionOptionKind, RequestPermissionOutcome,
+        RequestPermissionRequest, RequestPermissionResponse,
+        SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption,
+        SessionConfigOptionCategory, SessionConfigOptionValue,
+        SessionConfigSelectOptions, SessionNotification, SessionUpdate,
+        SetSessionConfigOptionRequest, StopReason, TextContent,
+        ToolCallStatus as AcpToolCallStatus, ToolKind,
     };
     use agent_client_protocol::v1::{
         ActiveSession, ConnectionTo, SessionMessage, SessionSetup,
     };
-    use agent_client_protocol::{Agent, ByteStreams, Client};
+    use agent_client_protocol::{Agent, ByteStreams, Client, ErrorCode};
     use sha2::{Digest, Sha256};
     use tokio::io::AsyncReadExt as _;
     use tokio::process::{Child, Command};
@@ -48,13 +49,15 @@ mod runtime {
     use crate::registry::{AcpLaunchKind, AcpSpec, AiRegistry};
     use crate::text::{first_line_snippet, strip_thinking_from_text};
     use crate::types::{
-        AiEvent, AiStage, CapabilityPolicy, ConnectionResult, DiscoveredModel,
-        McpServerSpec, ModelDiscoveryResult, ModelSpeedResult,
-        PermissionPolicy, ProviderProfile, SessionMode, SkillInjectionMode,
-        SkillSpec, TaskDispatch, TaskInput, TaskResult, ToolCallStatus,
+        AcpAuthMethod, AcpAuthStatus, AiEvent, AiStage, CapabilityPolicy,
+        ConnectionResult, DiscoveredModel, McpServerSpec, ModelDiscoveryResult,
+        ModelSpeedResult, PermissionPolicy, ProbeOptions, ProviderProfile,
+        SessionMode, SkillInjectionMode, SkillSpec, TaskDispatch, TaskInput,
+        TaskResult, ToolCallStatus,
     };
 
     const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+    const AUTH_TIMEOUT: Duration = Duration::from_secs(120);
     const CANCEL_DRAIN_GRACE: Duration = Duration::from_millis(450);
     const ONESHOT_EXIT_GRACE: Duration = Duration::from_millis(250);
     const PERSISTENT_SHUTDOWN_GRACE: Duration = Duration::from_millis(150);
@@ -228,21 +231,27 @@ mod runtime {
             &self,
             registry: &AiRegistry,
             profile: &ProviderProfile,
+            opts: &ProbeOptions,
         ) -> Result<ConnectionResult, AiError> {
+            if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                return Err(AiError::Cancelled);
+            }
             let acp_profile = extract_acp_profile(profile)?;
+            validate_acp_profile(&acp_profile)?;
             let env = ProcessEnv::current();
             let launch = resolve_launch(registry, acp_profile, &env)?;
             let cwd = resolve_working_dir(None)?;
             let perm_slot: PermissionSlot =
                 Arc::new(StdMutex::new(PermissionPolicy::DenyAll));
+            let timeout = opts.timeout.unwrap_or(HANDSHAKE_TIMEOUT);
 
             let init_resp = run_handshake_with_fallback(
                 &launch,
                 &cwd,
                 &env,
                 &perm_slot,
-                None,
-                HANDSHAKE_TIMEOUT,
+                opts.cancel.as_ref(),
+                timeout,
             )
             .await?;
 
@@ -269,20 +278,27 @@ mod runtime {
             &self,
             registry: &AiRegistry,
             profile: &ProviderProfile,
+            opts: &ProbeOptions,
         ) -> Result<ModelDiscoveryResult, AiError> {
+            if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                return Err(AiError::Cancelled);
+            }
             let acp_profile = extract_acp_profile(profile)?;
+            validate_acp_profile(&acp_profile)?;
             let env = ProcessEnv::current();
             let launch = resolve_launch(registry, acp_profile, &env)?;
             let cwd = resolve_working_dir(None)?;
             let perm_slot: PermissionSlot =
                 Arc::new(StdMutex::new(PermissionPolicy::DenyAll));
+            let timeout = opts.timeout.unwrap_or(HANDSHAKE_TIMEOUT);
 
             let (init_resp, sess_resp) = run_session_probe_with_fallback(
                 &launch,
                 &cwd,
                 &env,
                 &perm_slot,
-                HANDSHAKE_TIMEOUT,
+                opts.cancel.as_ref(),
+                timeout,
             )
             .await?;
 
@@ -306,6 +322,82 @@ mod runtime {
             };
 
             Ok(ModelDiscoveryResult { models, note })
+        }
+
+        #[allow(
+            clippy::unused_self,
+            reason = "uniform runtime method signature across AcpRuntime"
+        )]
+        pub(crate) async fn probe_acp_auth(
+            &self,
+            registry: &AiRegistry,
+            profile: &ProviderProfile,
+            opts: &ProbeOptions,
+        ) -> Result<AcpAuthStatus, AiError> {
+            if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                return Err(AiError::Cancelled);
+            }
+            let acp_profile = extract_acp_profile(profile)?;
+            validate_acp_profile(&acp_profile)?;
+            let env = ProcessEnv::current();
+            let launch = resolve_launch(registry, acp_profile, &env)?;
+            let cwd = resolve_working_dir(None)?;
+            let perm_slot: PermissionSlot =
+                Arc::new(StdMutex::new(PermissionPolicy::DenyAll));
+            let timeout = opts.timeout.unwrap_or(HANDSHAKE_TIMEOUT);
+
+            run_auth_probe_with_fallback(
+                &launch,
+                &cwd,
+                &env,
+                &perm_slot,
+                opts.cancel.as_ref(),
+                timeout,
+            )
+            .await
+        }
+
+        #[allow(
+            clippy::unused_self,
+            reason = "uniform runtime method signature across AcpRuntime"
+        )]
+        pub(crate) async fn authenticate_acp(
+            &self,
+            registry: &AiRegistry,
+            profile: &ProviderProfile,
+            method_id: &str,
+            opts: &ProbeOptions,
+        ) -> Result<AcpAuthStatus, AiError> {
+            if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                return Err(AiError::Cancelled);
+            }
+            let trimmed_method = method_id.trim();
+            if trimmed_method.is_empty() {
+                return Err(AiError::InvalidConfig(
+                    "ACP auth method_id must not be empty".into(),
+                ));
+            }
+            validate_acp_token("auth method_id", trimmed_method)?;
+
+            let acp_profile = extract_acp_profile(profile)?;
+            validate_acp_profile(&acp_profile)?;
+            let env = ProcessEnv::current();
+            let launch = resolve_launch(registry, acp_profile, &env)?;
+            let cwd = resolve_working_dir(None)?;
+            let perm_slot: PermissionSlot =
+                Arc::new(StdMutex::new(PermissionPolicy::DenyAll));
+            let timeout = opts.timeout.unwrap_or(AUTH_TIMEOUT);
+
+            run_authenticate_with_fallback(
+                &launch,
+                &cwd,
+                &env,
+                &perm_slot,
+                trimmed_method,
+                opts.cancel.as_ref(),
+                timeout,
+            )
+            .await
         }
 
         pub(crate) async fn probe_model(
@@ -346,7 +438,7 @@ mod runtime {
                     .map(str::to_owned),
                 args_override: acp_profile.args_override.cloned(),
                 model: if model.trim().is_empty() {
-                    acp_profile.model.map(str::to_owned)
+                    None
                 } else {
                     Some(model.to_owned())
                 },
@@ -419,7 +511,9 @@ mod runtime {
                 return Err(AiError::Cancelled);
             }
 
+            let started = Instant::now();
             let acp_profile = extract_acp_profile(profile)?;
+            validate_acp_profile(&acp_profile)?;
             let env = ProcessEnv::current();
             let launch = resolve_launch(registry, acp_profile, &env)?;
             let abs_cwd = resolve_working_dir(task.working_dir.as_deref())?;
@@ -448,7 +542,7 @@ mod runtime {
                 AiEvent::Stage(AiStage::Connecting),
             );
 
-            match effective_mode {
+            let outcome = match effective_mode {
                 SessionMode::OneShot => {
                     let payload = TurnPayload {
                         prompt_blocks,
@@ -494,7 +588,12 @@ mod runtime {
                     )
                     .await
                 }
-            }
+            };
+            outcome.map(|mut res| {
+                res.latency_ms = u64::try_from(started.elapsed().as_millis())
+                    .unwrap_or(u64::MAX);
+                res
+            })
         }
 
         pub(crate) async fn close_persistent_session(
@@ -1471,6 +1570,7 @@ mod runtime {
         cwd: &Path,
         env: &ProcessEnv,
         perm_slot: &PermissionSlot,
+        cancel: Option<&CancelToken>,
         timeout: Duration,
     ) -> Result<(InitializeResponse, NewSessionResponse), AiError> {
         let mut attempt_args = launch.primary_args.clone();
@@ -1510,7 +1610,8 @@ mod runtime {
                             "ai-dock",
                             env!("CARGO_PKG_VERSION"),
                         ));
-                    let init_resp = match tokio::time::timeout(
+                    let init_resp = match race_op_cancel_timeout(
+                        cancel,
                         timeout,
                         cx.send_request(init_req).block_task(),
                     )
@@ -1518,16 +1619,15 @@ mod runtime {
                     {
                         Ok(Ok(resp)) => resp,
                         Ok(Err(err)) => return Err(err),
-                        Err(_) => {
-                            return Err(ai_err_to_acp_error(
-                                &AiError::Timeout(timeout),
-                            ));
+                        Err(race_err) => {
+                            return Err(race_err_to_acp_error(race_err));
                         }
                     };
                     *handshake_done_ref = true;
 
                     let SessionSetup { response, .. } =
-                        match tokio::time::timeout(
+                        match race_op_cancel_timeout(
+                            cancel,
                             timeout,
                             cx.build_session_from(NewSessionRequest::new(cwd))
                                 .block_task()
@@ -1537,10 +1637,8 @@ mod runtime {
                         {
                             Ok(Ok(setup)) => setup,
                             Ok(Err(err)) => return Err(err),
-                            Err(_) => {
-                                return Err(ai_err_to_acp_error(
-                                    &AiError::Timeout(timeout),
-                                ));
+                            Err(race_err) => {
+                                return Err(race_err_to_acp_error(race_err));
                             }
                         };
 
@@ -1552,6 +1650,367 @@ mod runtime {
 
             match res {
                 Ok(pair) => return Ok(pair),
+                Err(acp_err) => {
+                    if let Some(mapped) =
+                        try_extract_embedded_ai_error(&acp_err)
+                    {
+                        return Err(mapped);
+                    }
+                    if !handshake_done
+                        && !retried_fallback
+                        && let Some(ref fb) = launch.fallback_args
+                        && fb != &attempt_args
+                    {
+                        retried_fallback = true;
+                        attempt_args = fb.clone();
+                        continue;
+                    }
+                    let stderr_tail = stderr_buf
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    return Err(format_acp_process_error(
+                        &launch.spec.id,
+                        &acp_err,
+                        &stderr_tail,
+                    ));
+                }
+            }
+        }
+    }
+
+    fn extract_agent_auth_methods(
+        init_resp: &InitializeResponse,
+    ) -> Vec<AcpAuthMethod> {
+        init_resp
+            .auth_methods
+            .iter()
+            .filter_map(|m| match m {
+                AuthMethod::Agent(agent_m) => Some(AcpAuthMethod {
+                    id: agent_m.id.0.to_string(),
+                    name: agent_m.name.clone(),
+                    description: agent_m.description.clone(),
+                }),
+                AuthMethod::Terminal(_) | _ => None,
+            })
+            .collect()
+    }
+
+    fn build_auth_status(
+        init_resp: &InitializeResponse,
+        launch: &ResolvedLaunch,
+        authenticated: bool,
+        detail: Option<String>,
+    ) -> AcpAuthStatus {
+        let agent_name = init_resp.agent_info.as_ref().map_or_else(
+            || launch.spec.display_name.clone(),
+            |i| i.name.clone(),
+        );
+        let agent_version =
+            init_resp.agent_info.as_ref().map(|i| i.version.clone());
+        AcpAuthStatus {
+            handshake_ok: true,
+            authenticated,
+            agent_name,
+            agent_version,
+            protocol_version: init_resp.protocol_version.to_string(),
+            endpoint: launch.program.display().to_string(),
+            auth_methods: extract_agent_auth_methods(init_resp),
+            detail,
+        }
+    }
+
+    fn is_auth_required_error(err: &agent_client_protocol::Error) -> bool {
+        if err.code == ErrorCode::AUTH_REQUIRED {
+            return true;
+        }
+        let lower = err.message.to_ascii_lowercase();
+        [
+            "auth required",
+            "authentication required",
+            "not authenticated",
+            "unauthenticated",
+            "login required",
+            "please login",
+            "unauthorized",
+        ]
+        .iter()
+        .any(|needle| lower.contains(needle))
+    }
+
+    async fn run_auth_probe_with_fallback(
+        launch: &ResolvedLaunch,
+        cwd: &Path,
+        env: &ProcessEnv,
+        perm_slot: &PermissionSlot,
+        cancel: Option<&CancelToken>,
+        timeout: Duration,
+    ) -> Result<AcpAuthStatus, AiError> {
+        let mut attempt_args = launch.primary_args.clone();
+        let mut retried_fallback = false;
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            let SpawnedAcpChild {
+                mut child,
+                stdin,
+                stdout,
+                stderr_buf,
+            } = spawn_acp_child(&launch.program, &attempt_args, cwd, env)?;
+            let transport =
+                ByteStreams::new(stdin.compat_write(), stdout.compat());
+
+            let perm_for_cb = Arc::clone(perm_slot);
+            let client = Client.v1().name("ai-dock").on_receive_request(
+                async move |req: RequestPermissionRequest, responder, _cx| {
+                    let outcome = {
+                        let policy = perm_for_cb
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        evaluate_permission(&policy, &req)
+                    };
+                    responder.respond(RequestPermissionResponse::new(outcome))
+                },
+                agent_client_protocol::on_receive_request!(),
+            );
+
+            let mut handshake_done = false;
+            let handshake_done_ref = &mut handshake_done;
+
+            let res = client
+                .connect_with(transport, async move |cx| {
+                    let init_req = InitializeRequest::new(ProtocolVersion::V1)
+                        .client_info(Implementation::new(
+                            "ai-dock",
+                            env!("CARGO_PKG_VERSION"),
+                        ));
+                    let init_rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(1));
+                    let init_resp = match race_op_cancel_timeout(
+                        cancel,
+                        init_rem,
+                        cx.send_request(init_req).block_task(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(resp)) => resp,
+                        Ok(Err(err)) => return Err(err),
+                        Err(race_err) => {
+                            return Err(race_err_to_acp_error(race_err));
+                        }
+                    };
+                    *handshake_done_ref = true;
+
+                    let sess_rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(1));
+                    match race_op_cancel_timeout(
+                        cancel,
+                        sess_rem,
+                        cx.build_session_from(NewSessionRequest::new(cwd))
+                            .block_task()
+                            .start_session(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => Ok(build_auth_status(
+                            &init_resp, launch, true, None,
+                        )),
+                        Ok(Err(err)) if is_auth_required_error(&err) => {
+                            Ok(build_auth_status(
+                                &init_resp,
+                                launch,
+                                false,
+                                Some(err.to_string()),
+                            ))
+                        }
+                        Ok(Err(err)) => Err(err),
+                        Err(race_err) => Err(race_err_to_acp_error(race_err)),
+                    }
+                })
+                .await;
+
+            reap_oneshot_child(&mut child).await;
+
+            match res {
+                Ok(status) => return Ok(status),
+                Err(acp_err) => {
+                    if let Some(mapped) =
+                        try_extract_embedded_ai_error(&acp_err)
+                    {
+                        return Err(mapped);
+                    }
+                    if !handshake_done
+                        && !retried_fallback
+                        && let Some(ref fb) = launch.fallback_args
+                        && fb != &attempt_args
+                    {
+                        retried_fallback = true;
+                        attempt_args = fb.clone();
+                        continue;
+                    }
+                    let stderr_tail = stderr_buf
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
+                    return Err(format_acp_process_error(
+                        &launch.spec.id,
+                        &acp_err,
+                        &stderr_tail,
+                    ));
+                }
+            }
+        }
+    }
+
+    async fn run_authenticate_with_fallback(
+        launch: &ResolvedLaunch,
+        cwd: &Path,
+        env: &ProcessEnv,
+        perm_slot: &PermissionSlot,
+        method_id: &str,
+        cancel: Option<&CancelToken>,
+        timeout: Duration,
+    ) -> Result<AcpAuthStatus, AiError> {
+        let mut attempt_args = launch.primary_args.clone();
+        let mut retried_fallback = false;
+        let deadline = Instant::now() + timeout;
+
+        loop {
+            let SpawnedAcpChild {
+                mut child,
+                stdin,
+                stdout,
+                stderr_buf,
+            } = spawn_acp_child(&launch.program, &attempt_args, cwd, env)?;
+            let transport =
+                ByteStreams::new(stdin.compat_write(), stdout.compat());
+
+            let perm_for_cb = Arc::clone(perm_slot);
+            let client = Client.v1().name("ai-dock").on_receive_request(
+                async move |req: RequestPermissionRequest, responder, _cx| {
+                    let outcome = {
+                        let policy = perm_for_cb
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        evaluate_permission(&policy, &req)
+                    };
+                    responder.respond(RequestPermissionResponse::new(outcome))
+                },
+                agent_client_protocol::on_receive_request!(),
+            );
+
+            let mut handshake_done = false;
+            let handshake_done_ref = &mut handshake_done;
+
+            let res = client
+                .connect_with(transport, async move |cx| {
+                    let init_req = InitializeRequest::new(ProtocolVersion::V1)
+                        .client_info(Implementation::new(
+                            "ai-dock",
+                            env!("CARGO_PKG_VERSION"),
+                        ));
+                    let init_timeout = HANDSHAKE_TIMEOUT.min(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(1)),
+                    );
+                    let init_resp = match race_op_cancel_timeout(
+                        cancel,
+                        init_timeout,
+                        cx.send_request(init_req).block_task(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(resp)) => resp,
+                        Ok(Err(err)) => return Err(err),
+                        Err(race_err) => {
+                            return Err(race_err_to_acp_error(race_err));
+                        }
+                    };
+                    *handshake_done_ref = true;
+
+                    let is_terminal = init_resp.auth_methods.iter().any(|m| {
+                        matches!(m, AuthMethod::Terminal(t) if t.id.0.as_ref() == method_id)
+                    });
+                    if is_terminal {
+                        return Err(ai_err_to_acp_error(
+                            &AiError::InvalidConfig(format!(
+                                "ACP auth method `{method_id}` requires \
+                                 terminal login outside ai-dock"
+                            )),
+                        ));
+                    }
+                    let agent_methods = extract_agent_auth_methods(&init_resp);
+                    if !init_resp.auth_methods.is_empty()
+                        && !agent_methods.iter().any(|m| m.id == method_id)
+                    {
+                        return Err(ai_err_to_acp_error(
+                            &AiError::InvalidConfig(format!(
+                                "unknown ACP auth method `{method_id}`"
+                            )),
+                        ));
+                    }
+
+                    let auth_req = AuthenticateRequest::new(AuthMethodId::new(
+                        method_id.to_owned(),
+                    ));
+                    let auth_rem = deadline
+                        .saturating_duration_since(Instant::now())
+                        .max(Duration::from_millis(1));
+                    match race_op_cancel_timeout(
+                        cancel,
+                        auth_rem,
+                        cx.send_request(auth_req).block_task(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(err)) => return Err(err),
+                        Err(race_err) => {
+                            return Err(race_err_to_acp_error(race_err));
+                        }
+                    }
+
+                    let verify_timeout = HANDSHAKE_TIMEOUT.min(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .max(Duration::from_millis(1)),
+                    );
+                    match race_op_cancel_timeout(
+                        cancel,
+                        verify_timeout,
+                        cx.build_session_from(NewSessionRequest::new(cwd))
+                            .block_task()
+                            .start_session(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(_)) => Ok(build_auth_status(
+                            &init_resp,
+                            launch,
+                            true,
+                            None,
+                        )),
+                        Ok(Err(err)) if is_auth_required_error(&err) => {
+                            Ok(build_auth_status(
+                                &init_resp,
+                                launch,
+                                false,
+                                Some(err.to_string()),
+                            ))
+                        }
+                        Ok(Err(err)) => Err(err),
+                        Err(race_err) => Err(race_err_to_acp_error(race_err)),
+                    }
+                })
+                .await;
+
+            reap_oneshot_child(&mut child).await;
+
+            match res {
+                Ok(status) => return Ok(status),
                 Err(acp_err) => {
                     if let Some(mapped) =
                         try_extract_embedded_ai_error(&acp_err)
@@ -1784,6 +2243,8 @@ mod runtime {
             warnings,
             session_id: Some(session.session_id().0.to_string()),
             finish_reason: None,
+            usage: None,
+            latency_ms: 0,
         })
     }
 
@@ -1920,6 +2381,32 @@ mod runtime {
         model: Option<&'a str>,
         session_mode_override: Option<&'a SessionMode>,
         permission_policy_override: Option<&'a PermissionPolicy>,
+    }
+
+    fn validate_acp_token(label: &str, value: &str) -> Result<(), AiError> {
+        if value.chars().any(char::is_control) {
+            return Err(AiError::InvalidConfig(format!(
+                "ACP `{label}` must not contain control characters or newlines"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_acp_profile(
+        profile: &AcpProfileRef<'_>,
+    ) -> Result<(), AiError> {
+        if let Some(cmd) = profile.command_override {
+            validate_acp_token("command_override", cmd)?;
+        }
+        if let Some(m) = profile.model {
+            validate_acp_token("model", m)?;
+        }
+        if let Some(args) = profile.args_override {
+            for arg in args {
+                validate_acp_token("args_override", arg)?;
+            }
+        }
+        Ok(())
     }
 
     fn extract_acp_profile(
@@ -2542,7 +3029,10 @@ mod runtime {
         cmd.stderr(Stdio::piped());
         cmd.env("TERM", "dumb");
         cmd.env("NO_COLOR", "1");
-        cmd.env("PATH", env.enriched_path_var());
+        cmd.env(
+            "PATH",
+            env.enriched_path_var_for(&[&prepared.program, program]),
+        );
         cmd.current_dir(abs_cwd);
         cmd.kill_on_drop(true);
 
@@ -2804,6 +3294,7 @@ mod runtime {
                 local_app_data: None,
                 app_data: None,
                 extra_dirs: Vec::new(),
+                use_login_shell_fallback: false,
             }
         }
 

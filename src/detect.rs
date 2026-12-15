@@ -326,22 +326,21 @@ fn probe_version(
 ) -> Option<String> {
     const MAX_VERSION_CHARS: usize = 120;
 
-    let args = if version_args.is_empty() {
-        vec!["--version".to_owned()]
-    } else {
-        version_args.to_vec()
-    };
+    if version_args.is_empty() {
+        return None;
+    }
 
     let output = runner
         .run(CommandRequest {
             program: program.to_path_buf(),
-            args,
+            args: version_args.to_vec(),
             envs: Vec::new(),
             cwd: None,
             stdin_data: None,
             timeout: opts.timeout,
             cancel: opts.cancel.clone(),
             env_context: Some(env.clone()),
+            max_output_bytes: None,
         })
         .ok()?;
 
@@ -395,6 +394,7 @@ mod tests {
             local_app_data: None,
             app_data: None,
             extra_dirs: Vec::new(),
+            use_login_shell_fallback: false,
         }
     }
 
@@ -594,7 +594,7 @@ mod tests {
     }
 
     #[test]
-    fn detection_respects_cancel_token_and_default_version_args() {
+    fn detection_respects_cancel_token_and_empty_version_args_opt_out() {
         let dir = TempDir::new().unwrap();
         let _exe = write_stub_exe(dir.path(), "tool");
         let reg = AiRegistry::empty()
@@ -621,7 +621,7 @@ mod tests {
         let env = isolated_env(dir.path());
         let runner = MockRunner {
             calls: AtomicUsize::new(0),
-            output: Err("timed out".into()),
+            output: Err("should not be called".into()),
         };
         let reports = LocalDetector::detect_cli_tools_with(
             reg.cli_specs(),
@@ -630,6 +630,7 @@ mod tests {
             &runner,
         );
         assert_eq!(reports.len(), 1);
+        assert_eq!(runner.calls.load(Ordering::Relaxed), 0);
         assert!(matches!(
             reports[0].status,
             InstallStatus::Installed { version: None, .. }

@@ -9,6 +9,7 @@ use crate::error::AiError;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NormalizedEndpoints {
     pub protocol: ApiProtocol,
+    pub origin_url: String,
     pub sdk_base_url: String,
     pub models_url: String,
     pub chat_completions_url: String,
@@ -62,7 +63,27 @@ fn strip_gemini_model_action(path: &str) -> Option<&str> {
 
 /// Normalizes a user-supplied or preset base URL for `protocol` and enforces
 /// `https://` unless the host is loopback or `allow_insecure_http` is set.
+#[allow(
+    dead_code,
+    reason = "used by unit tests and general callers without preset context"
+)]
 pub fn normalize_endpoints(
+    protocol: ApiProtocol,
+    raw_base_url: Option<&str>,
+    allow_insecure_http: bool,
+) -> Result<NormalizedEndpoints, AiError> {
+    normalize_endpoints_for_preset(
+        "",
+        protocol,
+        raw_base_url,
+        allow_insecure_http,
+    )
+}
+
+/// Normalizes a user-supplied or preset base URL with preset-specific rules
+/// (for example, auto-appending `/v1` on Ollama URLs without a path).
+pub fn normalize_endpoints_for_preset(
+    preset_id: &str,
     protocol: ApiProtocol,
     raw_base_url: Option<&str>,
     allow_insecure_http: bool,
@@ -113,13 +134,29 @@ pub fn normalize_endpoints(
     parsed.set_fragment(None);
 
     let mut path = parsed.path().trim_end_matches('/').to_owned();
+    let is_ollama = preset_id.eq_ignore_ascii_case("ollama")
+        && protocol == ApiProtocol::OpenAi;
     match protocol {
         ApiProtocol::OpenAi => {
-            for suffix in ["/chat/completions", "/models"] {
+            let suffixes: &[&str] = if is_ollama {
+                &[
+                    "/chat/completions",
+                    "/models",
+                    "/api/tags",
+                    "/api/chat",
+                    "/api/generate",
+                ]
+            } else {
+                &["/chat/completions", "/models"]
+            };
+            for suffix in suffixes {
                 if let Some(stripped) = strip_suffix_ci(&path, suffix) {
                     path = stripped.trim_end_matches('/').to_owned();
                     break;
                 }
+            }
+            if is_ollama && path.is_empty() {
+                "/v1".clone_into(&mut path);
             }
         }
         ApiProtocol::Anthropic => {
@@ -171,6 +208,10 @@ pub fn normalize_endpoints(
         }
     }
 
+    let mut origin_parsed = parsed.clone();
+    origin_parsed.set_path("");
+    let origin_url = origin_parsed.as_str().trim_end_matches('/').to_owned();
+
     parsed.set_path(&path);
     let base_no_slash = parsed.as_str().trim_end_matches('/').to_owned();
 
@@ -209,6 +250,7 @@ pub fn normalize_endpoints(
 
     Ok(NormalizedEndpoints {
         protocol,
+        origin_url,
         sdk_base_url,
         models_url,
         chat_completions_url,
@@ -220,7 +262,7 @@ pub fn normalize_endpoints(
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_endpoints;
+    use super::{normalize_endpoints, normalize_endpoints_for_preset};
     use crate::api_preset::ApiProtocol;
     use crate::error::AiError;
 
@@ -300,5 +342,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(cred_err, AiError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn ollama_preset_appends_v1_when_path_is_empty() {
+        let ollama = normalize_endpoints_for_preset(
+            "ollama",
+            ApiProtocol::OpenAi,
+            Some("http://127.0.0.1:11434"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ollama.origin_url, "http://127.0.0.1:11434");
+        assert_eq!(ollama.sdk_base_url, "http://127.0.0.1:11434/v1");
+        assert_eq!(ollama.models_url, "http://127.0.0.1:11434/v1/models");
+
+        let ollama_tags = normalize_endpoints_for_preset(
+            "ollama",
+            ApiProtocol::OpenAi,
+            Some("http://127.0.0.1:11434/api/tags"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(ollama_tags.sdk_base_url, "http://127.0.0.1:11434/v1");
+
+        let generic = normalize_endpoints_for_preset(
+            "openai",
+            ApiProtocol::OpenAi,
+            Some("http://127.0.0.1:8080"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(generic.sdk_base_url, "http://127.0.0.1:8080");
     }
 }

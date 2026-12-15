@@ -10,19 +10,21 @@ use std::time::{Duration, Instant};
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk,
-    Implementation, InitializeRequest, InitializeResponse, NewSessionRequest,
-    NewSessionResponse, PermissionOption, PermissionOptionId,
-    PermissionOptionKind, PromptRequest, PromptResponse,
-    RequestPermissionOutcome, RequestPermissionRequest,
+    AgentCapabilities, AuthMethod, AuthMethodAgent, AuthMethodTerminal,
+    AuthenticateRequest, AuthenticateResponse, CancelNotification,
+    ContentBlock, ContentChunk, Implementation, InitializeRequest,
+    InitializeResponse, NewSessionRequest, NewSessionResponse,
+    PermissionOption, PermissionOptionId, PermissionOptionKind, PromptRequest,
+    PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SessionNotification, SessionUpdate, StopReason,
     TextContent, ToolCall, ToolCallId, ToolCallStatus as AcpToolCallStatus,
     ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use ai_dock::{
-    AiDock, AiError, AiEvent, AiRegistry, CancelToken, CapabilityPolicy,
-    IsolationPolicy, McpServerSpec, PermissionPolicy, ProviderProfile,
-    SessionMode, SubagentSpec, TaskDispatch, TaskInput, ToolDef, ToolExecutor,
+    AcpAuthMethod, AiDock, AiError, AiEvent, AiRegistry, CancelToken,
+    CapabilityPolicy, IsolationPolicy, McpServerSpec, PermissionPolicy,
+    ProbeOptions, ProviderProfile, SessionMode, SubagentSpec, TaskDispatch,
+    TaskInput, ToolDef, ToolExecutor,
 };
 use tempfile::TempDir;
 
@@ -69,6 +71,25 @@ fn send_response<T: serde::Serialize>(
             "jsonrpc": "2.0",
             "id": id,
             "result": serde_json::to_value(result).unwrap(),
+        }),
+    );
+}
+
+fn send_error(
+    out: &Arc<Mutex<std::io::Stdout>>,
+    id: &serde_json::Value,
+    code: i32,
+    message: &str,
+) {
+    write_json_line(
+        out,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": code,
+                "message": message,
+            },
         }),
     );
 }
@@ -187,19 +208,55 @@ fn run_mock_acp_server() -> ! {
     let mut session_seq = 0_u64;
     let mut sessions: HashMap<String, (PathBuf, usize)> = HashMap::new();
     let next_srv_req_id = AtomicU64::new(9000);
+    let auth_required = std::env::var_os("AI_DOCK_ACP_AUTH_REQUIRED").is_some();
+    let slow_auth = std::env::var_os("AI_DOCK_ACP_AUTH_SLEEP").is_some();
+    let slow_init = std::env::var_os("AI_DOCK_ACP_INIT_SLEEP").is_some();
+    let mut is_authenticated = !auth_required;
 
     while let Ok(StdinRequest { id, method, params }) = msg_rx.recv() {
         match method.as_str() {
             "initialize" => {
+                if slow_init {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
                 let req: InitializeRequest =
                     serde_json::from_value(params).unwrap();
-                let resp = InitializeResponse::new(ProtocolVersion::V1)
+                let mut resp = InitializeResponse::new(ProtocolVersion::V1)
                     .agent_capabilities(AgentCapabilities::new())
                     .agent_info(Implementation::new("mock-acp", "1.2.3"));
+                if auth_required {
+                    resp = resp.auth_methods(vec![
+                        AuthMethod::Agent(
+                            AuthMethodAgent::new("oauth", "OAuth Login")
+                                .description("Sign in via browser"),
+                        ),
+                        AuthMethod::Terminal(AuthMethodTerminal::new(
+                            "term-only",
+                            "Terminal",
+                        )),
+                    ]);
+                }
                 let _ = req.protocol_version;
                 send_response(&out, &id, &resp);
             }
+            "authenticate" => {
+                if slow_auth {
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+                let req: AuthenticateRequest =
+                    serde_json::from_value(params).unwrap();
+                if req.method_id.0.as_ref() == "oauth" {
+                    is_authenticated = true;
+                    send_response(&out, &id, &AuthenticateResponse::new());
+                } else {
+                    send_error(&out, &id, -32602, "unsupported auth method");
+                }
+            }
             "session/new" => {
+                if !is_authenticated {
+                    send_error(&out, &id, -32000, "Authentication required");
+                    continue;
+                }
                 let req: NewSessionRequest =
                     serde_json::from_value(params).unwrap();
                 session_seq += 1;
@@ -816,6 +873,157 @@ async fn test_persistent_http_mcp_strict_capability_gating(
         .unwrap();
 }
 
+async fn test_acp_auth_probe_authenticate_and_probe_options(
+    dock: &AiDock,
+    normal_exe: &std::path::Path,
+    auth_exe: &std::path::Path,
+    slow_auth_exe: &std::path::Path,
+    slow_init_exe: &std::path::Path,
+) {
+    let normal_profile = mock_acp_profile(
+        normal_exe,
+        SessionMode::OneShot,
+        PermissionPolicy::DenyAll,
+    );
+    let auth_profile = mock_acp_profile(
+        auth_exe,
+        SessionMode::OneShot,
+        PermissionPolicy::DenyAll,
+    );
+    let slow_auth_profile = mock_acp_profile(
+        slow_auth_exe,
+        SessionMode::OneShot,
+        PermissionPolicy::DenyAll,
+    );
+    let slow_init_profile = mock_acp_profile(
+        slow_init_exe,
+        SessionMode::OneShot,
+        PermissionPolicy::DenyAll,
+    );
+
+    // 1. Normal server reports authenticated = true
+    let ok_status = dock
+        .probe_acp_auth(&normal_profile, ProbeOptions::default())
+        .await
+        .expect("probe_acp_auth normal");
+    assert!(ok_status.handshake_ok);
+    assert!(ok_status.authenticated);
+    assert_eq!(ok_status.agent_name, "mock-acp");
+    assert_eq!(ok_status.agent_version.as_deref(), Some("1.2.3"));
+
+    // 2. Auth-required server reports authenticated = false and only Agent authMethods
+    let unauth_status = dock
+        .probe_acp_auth(&auth_profile, ProbeOptions::default())
+        .await
+        .expect("probe_acp_auth auth-required");
+    assert!(unauth_status.handshake_ok);
+    assert!(!unauth_status.authenticated);
+    assert!(unauth_status.detail.is_some());
+    assert_eq!(
+        unauth_status.auth_methods,
+        vec![AcpAuthMethod {
+            id: "oauth".into(),
+            name: "OAuth Login".into(),
+            description: Some("Sign in via browser".into()),
+        }]
+    );
+
+    // 3. Terminal or unknown method_id rejected with InvalidConfig
+    let term_err = dock
+        .authenticate_acp(&auth_profile, "term-only", ProbeOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(term_err, AiError::InvalidConfig(_)));
+
+    let unknown_err = dock
+        .authenticate_acp(
+            &auth_profile,
+            "missing-method",
+            ProbeOptions::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(unknown_err, AiError::InvalidConfig(_)));
+
+    // 4. Interactive authenticate with "oauth" succeeds and passes session/new
+    let authed = dock
+        .authenticate_acp(&auth_profile, "oauth", ProbeOptions::default())
+        .await
+        .expect("authenticate_acp oauth");
+    assert!(authed.handshake_ok);
+    assert!(authed.authenticated);
+
+    // 5. Slow authenticate respects CancelToken and custom timeout
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        trigger.cancel();
+    });
+    let cancel_err = dock
+        .authenticate_acp(
+            &slow_auth_profile,
+            "oauth",
+            ProbeOptions::default()
+                .with_timeout(Duration::from_secs(10))
+                .with_cancel(cancel),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cancel_err, AiError::Cancelled));
+
+    let timeout_err = dock
+        .authenticate_acp(
+            &slow_auth_profile,
+            "oauth",
+            ProbeOptions::default().with_timeout(Duration::from_millis(80)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(timeout_err, AiError::Timeout(_)));
+
+    // 6. test_connection_with_options & discover_models_with_options honor ProbeOptions
+    let conn_cancel = CancelToken::new();
+    let conn_trigger = conn_cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        conn_trigger.cancel();
+    });
+    let conn_cancel_err = dock
+        .test_connection_with_options(
+            &slow_init_profile,
+            ProbeOptions::default()
+                .with_timeout(Duration::from_secs(10))
+                .with_cancel(conn_cancel),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(conn_cancel_err, AiError::Cancelled));
+
+    let disc_timeout_err = dock
+        .discover_models_with_options(
+            &slow_init_profile,
+            ProbeOptions::default().with_timeout(Duration::from_millis(80)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(disc_timeout_err, AiError::Timeout(_)));
+
+    // 7. probe_model with empty string does NOT fall back to profile.model
+    let with_bad_model = ProviderProfile::Acp {
+        spec_id: "custom".into(),
+        command_override: Some(normal_exe.to_string_lossy().into_owned()),
+        args_override: Some(vec![]),
+        model: Some("nonexistent-model".into()),
+        session_mode_override: Some(SessionMode::OneShot),
+        permission_policy_override: Some(PermissionPolicy::DenyAll),
+    };
+    let speeds = dock
+        .benchmark_models(&with_bad_model, &[String::new()], 1, None, |_| {})
+        .await;
+    assert!(speeds[0].ok);
+}
+
 fn main() {
     if std::env::var_os("AI_DOCK_MOCK_ACP").is_some() {
         run_mock_acp_server();
@@ -830,45 +1038,78 @@ fn main() {
     let self_exe = std::env::current_exe().expect("current_exe");
 
     #[cfg(unix)]
-    let (launcher, sleep_launcher) = {
+    let (
+        launcher,
+        sleep_launcher,
+        auth_launcher,
+        slow_auth_launcher,
+        slow_init_launcher,
+    ) = {
         use std::os::unix::fs::PermissionsExt;
-        let p = exe_dir.path().join("mock-acp-launcher");
-        let body = format!(
-            "#!/bin/sh\nAI_DOCK_MOCK_ACP=1 exec \"{}\" \"$@\"\n",
-            self_exe.display()
-        );
-        std::fs::write(&p, body).unwrap();
-        let mut perms = std::fs::metadata(&p).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&p, perms).unwrap();
-
-        let sp = exe_dir.path().join("mock-acp-sleep-launcher");
-        let sbody = format!(
-            "#!/bin/sh\nAI_DOCK_MOCK_ACP=1 AI_DOCK_ACP_SLEEP_PROMPT=1 exec \"{}\" \"$@\"\n",
-            self_exe.display()
-        );
-        std::fs::write(&sp, sbody).unwrap();
-        let mut sperms = std::fs::metadata(&sp).unwrap().permissions();
-        sperms.set_mode(0o755);
-        std::fs::set_permissions(&sp, sperms).unwrap();
-        (p, sp)
+        let write_sh = |name: &str, env_prefix: &str| {
+            let p = exe_dir.path().join(name);
+            let body = format!(
+                "#!/bin/sh\nAI_DOCK_MOCK_ACP=1 {env_prefix} exec \"{}\" \"$@\"\n",
+                self_exe.display()
+            );
+            std::fs::write(&p, body).unwrap();
+            let mut perms = std::fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&p, perms).unwrap();
+            p
+        };
+        (
+            write_sh("mock-acp-launcher", ""),
+            write_sh("mock-acp-sleep-launcher", "AI_DOCK_ACP_SLEEP_PROMPT=1"),
+            write_sh("mock-acp-auth-launcher", "AI_DOCK_ACP_AUTH_REQUIRED=1"),
+            write_sh(
+                "mock-acp-slow-auth-launcher",
+                "AI_DOCK_ACP_AUTH_REQUIRED=1 AI_DOCK_ACP_AUTH_SLEEP=1",
+            ),
+            write_sh("mock-acp-slow-init-launcher", "AI_DOCK_ACP_INIT_SLEEP=1"),
+        )
     };
     #[cfg(windows)]
-    let (launcher, sleep_launcher) = {
-        let p = exe_dir.path().join("mock-acp-launcher.cmd");
-        let body = format!(
-            "@echo off\r\nset \"AI_DOCK_MOCK_ACP=1\"\r\n\"{}\" %*\r\n",
-            self_exe.display()
-        );
-        std::fs::write(&p, body).unwrap();
-
-        let sp = exe_dir.path().join("mock-acp-sleep-launcher.cmd");
-        let sbody = format!(
-            "@echo off\r\nset \"AI_DOCK_MOCK_ACP=1\"\r\nset \"AI_DOCK_ACP_SLEEP_PROMPT=1\"\r\n\"{}\" %*\r\n",
-            self_exe.display()
-        );
-        std::fs::write(&sp, sbody).unwrap();
-        (p, sp)
+    let (
+        launcher,
+        sleep_launcher,
+        auth_launcher,
+        slow_auth_launcher,
+        slow_init_launcher,
+    ) = {
+        let write_cmd = |name: &str, extra_env: &[(&str, &str)]| {
+            let p = exe_dir.path().join(format!("{name}.cmd"));
+            let mut body =
+                String::from("@echo off\r\nset \"AI_DOCK_MOCK_ACP=1\"\r\n");
+            for (k, v) in extra_env {
+                body.push_str(&format!("set \"{k}={v}\"\r\n"));
+            }
+            body.push_str(&format!("\"{}\" %*\r\n", self_exe.display()));
+            std::fs::write(&p, body).unwrap();
+            p
+        };
+        (
+            write_cmd("mock-acp-launcher", &[]),
+            write_cmd(
+                "mock-acp-sleep-launcher",
+                &[("AI_DOCK_ACP_SLEEP_PROMPT", "1")],
+            ),
+            write_cmd(
+                "mock-acp-auth-launcher",
+                &[("AI_DOCK_ACP_AUTH_REQUIRED", "1")],
+            ),
+            write_cmd(
+                "mock-acp-slow-auth-launcher",
+                &[
+                    ("AI_DOCK_ACP_AUTH_REQUIRED", "1"),
+                    ("AI_DOCK_ACP_AUTH_SLEEP", "1"),
+                ],
+            ),
+            write_cmd(
+                "mock-acp-slow-init-launcher",
+                &[("AI_DOCK_ACP_INIT_SLEEP", "1")],
+            ),
+        )
     };
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -903,6 +1144,17 @@ fn main() {
         );
         test_persistent_http_mcp_strict_capability_gating(&dock, &launcher)
             .await;
+        eprintln!(
+            "running e2e_acp_runtime::acp_auth_probe_authenticate_and_probe_options ..."
+        );
+        test_acp_auth_probe_authenticate_and_probe_options(
+            &dock,
+            &launcher,
+            &auth_launcher,
+            &slow_auth_launcher,
+            &slow_init_launcher,
+        )
+        .await;
         eprintln!("e2e_acp_runtime: all tests passed");
     });
 }

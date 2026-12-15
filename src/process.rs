@@ -6,6 +6,8 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cancel::CancelToken;
@@ -14,6 +16,9 @@ use crate::error::AiError;
 /// Leave generous headroom below `cmd.exe`'s 8,191-character command-line cap
 /// after adding `cmd.exe /d /c`, the script path, flags, and quoting.
 pub const WINDOWS_BATCH_MAX_ARG_CHARS: usize = 5_500;
+/// Default maximum combined bytes captured per stdout/stderr pipe before a
+/// runaway child process is terminated.
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NPM_SHIM_BYTES: usize = 32_768;
 
 /// Host operating system discriminant for Factory + Adapter dispatch.
@@ -46,6 +51,7 @@ pub struct ProcessEnv {
     pub local_app_data: Option<PathBuf>,
     pub app_data: Option<PathBuf>,
     pub extra_dirs: Vec<PathBuf>,
+    pub use_login_shell_fallback: bool,
 }
 
 impl ProcessEnv {
@@ -57,6 +63,7 @@ impl ProcessEnv {
             local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
             app_data: std::env::var_os("APPDATA").map(PathBuf::from),
             extra_dirs: Vec::new(),
+            use_login_shell_fallback: cfg!(unix),
         }
     }
 
@@ -65,8 +72,8 @@ impl ProcessEnv {
         self
     }
 
-    /// Resolves a bare executable name or direct path using enriched search
-    /// directories and platform executable extensions.
+    /// Resolves a bare executable name or direct path (including `~/`
+    /// expansion) using enriched search directories and platform extensions.
     pub fn resolve_executable(&self, command_or_name: &str) -> Option<PathBuf> {
         let adapter = ProcessAdapterFactory::create_for(self.os);
         let trimmed = command_or_name.trim();
@@ -74,8 +81,18 @@ impl ProcessEnv {
             return None;
         }
         let exts = adapter.executable_extensions();
+
+        if let Some(expanded) = self.expand_tilde(trimmed) {
+            let s = expanded.to_string_lossy();
+            return resolve_in_dir(None, &s, exts);
+        }
+
         let path = Path::new(trimmed);
-        if path.is_absolute() || path.components().count() > 1 {
+        if path.is_absolute()
+            || path.components().count() > 1
+            || trimmed.contains('/')
+            || trimmed.contains('\\')
+        {
             return resolve_in_dir(None, trimmed, exts);
         }
 
@@ -84,15 +101,82 @@ impl ProcessEnv {
                 return Some(found);
             }
         }
+
+        if self.use_login_shell_fallback && self.os == HostOs::current() {
+            for dir in login_shell_path_dirs() {
+                if let Some(found) = resolve_in_dir(Some(dir), trimmed, exts) {
+                    return Some(found);
+                }
+            }
+        }
         None
     }
 
-    /// Builds an enriched `PATH` string prepending `extra_dirs` and existing
-    /// platform binary directories before `self.path`.
-    pub fn enriched_path_var(&self) -> OsString {
+    /// Builds an enriched `PATH` string that also prepends the parent
+    /// directories of `programs` (so `#!/usr/bin/env node` resolves sibling
+    /// binaries in nvm/volta/fnm directories).
+    pub fn enriched_path_var_for(&self, programs: &[&Path]) -> OsString {
         let adapter = ProcessAdapterFactory::create_for(self.os);
-        let dirs = self.search_dirs(&*adapter);
+        let mut dirs = Vec::new();
+        for prog in programs {
+            if let Some(parent) = prog.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let p = parent.to_path_buf();
+                if !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
+        }
+        for dir in self.search_dirs(&*adapter) {
+            if !dirs.contains(&dir) {
+                dirs.push(dir);
+            }
+        }
+        if self.use_login_shell_fallback
+            && self.os == HostOs::current()
+            && (self.has_minimal_system_path()
+                || is_login_shell_cache_populated())
+        {
+            for dir in login_shell_path_dirs() {
+                if !dirs.contains(dir) {
+                    dirs.push(dir.clone());
+                }
+            }
+        }
         std::env::join_paths(dirs).unwrap_or_else(|_| self.path.clone())
+    }
+
+    fn expand_tilde(&self, raw: &str) -> Option<PathBuf> {
+        let home = self.home.as_ref()?;
+        if raw == "~" {
+            return Some(home.clone());
+        }
+        if let Some(rest) = raw.strip_prefix("~/") {
+            return Some(home.join(rest));
+        }
+        if self.os == HostOs::Windows
+            && let Some(rest) = raw.strip_prefix("~\\")
+        {
+            return Some(home.join(rest));
+        }
+        None
+    }
+
+    fn has_minimal_system_path(&self) -> bool {
+        if self.os == HostOs::Windows {
+            return false;
+        }
+        let entries: Vec<PathBuf> = std::env::split_paths(&self.path)
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        entries.is_empty()
+            || entries.iter().all(|p| {
+                matches!(
+                    p.to_str(),
+                    Some("/usr/bin" | "/bin" | "/usr/sbin" | "/sbin")
+                )
+            })
     }
 
     fn search_dirs(
@@ -155,6 +239,26 @@ pub trait ProcessPlatformAdapter: Send + Sync {
     ) -> PreparedInvocation;
 }
 
+fn push_unix_toolchain_dirs(dirs: &mut Vec<PathBuf>, home: &Path) {
+    for rel in [
+        ".local/bin",
+        ".cargo/bin",
+        ".bun/bin",
+        ".npm-global/bin",
+        ".volta/bin",
+        ".asdf/shims",
+        ".mise/shims",
+        ".local/share/pnpm",
+        "bin",
+    ] {
+        let mut p = home.to_path_buf();
+        for seg in rel.split('/') {
+            p.push(seg);
+        }
+        dirs.push(p);
+    }
+}
+
 /// Stateless macOS process adapter.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MacOsProcessAdapter;
@@ -163,11 +267,14 @@ impl ProcessPlatformAdapter for MacOsProcessAdapter {
     fn candidate_bin_dirs(&self, env: &ProcessEnv) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         if let Some(ref home) = env.home {
-            dirs.push(home.join(".local").join("bin"));
-            dirs.push(home.join(".cargo").join("bin"));
+            push_unix_toolchain_dirs(&mut dirs, home);
+            dirs.push(home.join("Library").join("pnpm"));
         }
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from(
+            "/Applications/Antigravity.app/Contents/Resources/app/bin",
+        ));
         dirs
     }
 
@@ -201,8 +308,7 @@ impl ProcessPlatformAdapter for LinuxProcessAdapter {
     fn candidate_bin_dirs(&self, env: &ProcessEnv) -> Vec<PathBuf> {
         let mut dirs = Vec::new();
         if let Some(ref home) = env.home {
-            dirs.push(home.join(".local").join("bin"));
-            dirs.push(home.join(".cargo").join("bin"));
+            push_unix_toolchain_dirs(&mut dirs, home);
         }
         dirs.push(PathBuf::from("/usr/local/bin"));
         dirs.push(PathBuf::from("/usr/bin"));
@@ -243,10 +349,15 @@ impl ProcessPlatformAdapter for WindowsProcessAdapter {
         if let Some(ref home) = env.home {
             dirs.push(home.join(".local").join("bin"));
             dirs.push(home.join(".cargo").join("bin"));
+            dirs.push(home.join(".bun").join("bin"));
+            dirs.push(home.join(".volta").join("bin"));
+            dirs.push(home.join(".mise").join("shims"));
         }
         if let Some(ref local) = env.local_app_data
             && !local.as_os_str().is_empty()
         {
+            dirs.push(local.join("Programs").join("antigravity").join("bin"));
+            dirs.push(local.join("pnpm"));
             dirs.push(local.join("Programs"));
         }
         if let Some(ref app_data) = env.app_data
@@ -322,6 +433,160 @@ impl ProcessAdapterFactory {
             HostOs::Windows => Box::new(WindowsProcessAdapter),
         }
     }
+}
+
+/// Returns `true` if `path` exists as a regular file and (on Unix) has an
+/// executable permission bit set.
+#[cfg_attr(
+    not(feature = "cli"),
+    allow(
+        dead_code,
+        reason = "used by CliRuntime when cli feature is enabled"
+    )
+)]
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+#[cfg(unix)]
+fn login_shell_cache() -> &'static std::sync::OnceLock<Vec<PathBuf>> {
+    static CACHE: std::sync::OnceLock<Vec<PathBuf>> =
+        std::sync::OnceLock::new();
+    &CACHE
+}
+
+#[cfg(unix)]
+fn is_login_shell_cache_populated() -> bool {
+    login_shell_cache().get().is_some()
+}
+
+#[cfg(not(unix))]
+const fn is_login_shell_cache_populated() -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn login_shell_path_dirs() -> &'static [PathBuf] {
+    login_shell_cache()
+        .get_or_init(probe_unix_login_shell_path)
+        .as_slice()
+}
+
+#[cfg(not(unix))]
+const fn login_shell_path_dirs() -> &'static [PathBuf] {
+    &[]
+}
+
+#[cfg(unix)]
+fn extract_sentinel_path_output(raw: &str) -> Option<&str> {
+    const START: &str = "__AI_DOCK_PATH_START__";
+    const END: &str = "__AI_DOCK_PATH_END__";
+    let (_, after_start) = raw.rsplit_once(START)?;
+    let (between, _) = after_start.split_once(END)?;
+    Some(between)
+}
+
+#[cfg(unix)]
+fn probe_unix_login_shell_path() -> Vec<PathBuf> {
+    let default_shell = if cfg!(target_os = "macos") {
+        "/bin/zsh"
+    } else {
+        "/bin/sh"
+    };
+    let shell_env = std::env::var("SHELL").ok();
+    let shell = shell_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && Path::new(s).is_file())
+        .unwrap_or(default_shell);
+
+    let is_fish = Path::new(shell)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("fish"));
+
+    let mut cmd = Command::new(shell);
+    if is_fish {
+        cmd.args([
+            "-l",
+            "-c",
+            "printf '__AI_DOCK_PATH_START__%s__AI_DOCK_PATH_END__' (string join ':' $PATH)",
+        ]);
+    } else {
+        cmd.args([
+            "-lc",
+            "printf '__AI_DOCK_PATH_START__%s__AI_DOCK_PATH_END__' \"$PATH\"",
+        ]);
+    }
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::piped());
+    cmd.stderr(Stdio::null());
+
+    let Ok(mut child) = cmd.spawn() else {
+        return Vec::new();
+    };
+    let stdout = child.stdout.take();
+    let reader_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout {
+            let _ = pipe.take(65_536).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    drop(reader_handle);
+                    return Vec::new();
+                }
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(Duration::from_millis(20)),
+                );
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop(reader_handle);
+                return Vec::new();
+            }
+        }
+    }
+
+    let bytes = reader_handle.join().unwrap_or_default();
+    let raw = String::from_utf8_lossy(&bytes);
+    let Some(path_str) = extract_sentinel_path_output(&raw) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in std::env::split_paths(path_str) {
+        if !entry.as_os_str().is_empty() && !dirs.contains(&entry) {
+            dirs.push(entry);
+        }
+    }
+    dirs
 }
 
 fn resolve_in_dir(
@@ -501,6 +766,7 @@ pub struct CommandRequest {
     pub timeout: Duration,
     pub cancel: Option<CancelToken>,
     pub env_context: Option<ProcessEnv>,
+    pub max_output_bytes: Option<usize>,
 }
 
 /// Captured stdout, stderr, and exit status from a completed subprocess.
@@ -552,7 +818,10 @@ impl CommandRunner for SystemCommandRunner {
 
         cmd.env("TERM", "dumb");
         cmd.env("NO_COLOR", "1");
-        cmd.env("PATH", env_ctx.enriched_path_var());
+        cmd.env(
+            "PATH",
+            env_ctx.enriched_path_var_for(&[&prepared.program, &req.program]),
+        );
         if let Some(ref cwd) = req.cwd {
             cmd.current_dir(cwd);
         }
@@ -576,26 +845,28 @@ impl CommandRunner for SystemCommandRunner {
             });
         }
 
+        let max_bytes =
+            req.max_output_bytes.unwrap_or(DEFAULT_MAX_OUTPUT_BYTES);
+        let overflowed = Arc::new(AtomicBool::new(false));
         let stdout_pipe = child.stdout.take();
         let stderr_pipe = child.stderr.take();
 
-        let stdout_handle = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stdout_pipe {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        });
-        let stderr_handle = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            if let Some(mut pipe) = stderr_pipe {
-                let _ = pipe.read_to_end(&mut buf);
-            }
-            buf
-        });
+        let stdout_handle =
+            spawn_bounded_pipe_reader(stdout_pipe, max_bytes, &overflowed);
+        let stderr_handle =
+            spawn_bounded_pipe_reader(stderr_pipe, max_bytes, &overflowed);
 
         let deadline = Instant::now() + req.timeout;
         let status = loop {
+            if overflowed.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                drop((stdout_handle, stderr_handle));
+                return Err(AiError::Process(format!(
+                    "`{}` output exceeded {max_bytes} byte limit",
+                    prepared.program.display()
+                )));
+            }
             if let Some(status) = child.try_wait().map_err(|err| {
                 AiError::Process(format!(
                     "failed waiting on `{}`: {err}",
@@ -627,6 +898,12 @@ impl CommandRunner for SystemCommandRunner {
 
         let stdout_bytes = stdout_handle.join().unwrap_or_default();
         let stderr_bytes = stderr_handle.join().unwrap_or_default();
+        if overflowed.load(Ordering::Acquire) {
+            return Err(AiError::Process(format!(
+                "`{}` output exceeded {max_bytes} byte limit",
+                prepared.program.display()
+            )));
+        }
 
         Ok(CommandOutput {
             status_code: status.code().unwrap_or(-1),
@@ -634,6 +911,34 @@ impl CommandRunner for SystemCommandRunner {
             stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
         })
     }
+}
+
+fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+    max_bytes: usize,
+    overflowed: &Arc<AtomicBool>,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    let overflow_flag = Arc::clone(overflowed);
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let Some(mut pipe) = pipe else {
+            return buf;
+        };
+        let mut chunk = [0_u8; 8192];
+        loop {
+            match pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > max_bytes {
+                        overflow_flag.store(true, Ordering::Release);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+        }
+        buf
+    })
 }
 
 #[cfg(test)]
@@ -661,6 +966,7 @@ mod tests {
             local_app_data: Some(dir.path().join("local")),
             app_data: Some(dir.path().join("roaming")),
             extra_dirs: Vec::new(),
+            use_login_shell_fallback: false,
         }
     }
 
@@ -781,6 +1087,7 @@ mod tests {
                 timeout: Duration::from_millis(120),
                 cancel: None,
                 env_context: None,
+                max_output_bytes: None,
             })
             .unwrap_err();
         assert!(
@@ -806,6 +1113,7 @@ mod tests {
                 timeout: Duration::from_secs(10),
                 cancel: Some(cancel),
                 env_context: None,
+                max_output_bytes: None,
             })
             .unwrap_err();
         assert!(matches!(cancel_err, AiError::Cancelled));
@@ -830,8 +1138,63 @@ mod tests {
             local_app_data: None,
             app_data: None,
             extra_dirs: Vec::new(),
+            use_login_shell_fallback: false,
         };
 
         assert_eq!(env.resolve_executable("win-cli"), Some(expected));
+    }
+
+    #[test]
+    fn tilde_expansion_parent_path_injection_and_output_cap_work() {
+        let dir = TempDir::new().unwrap();
+        let bin_sub = dir.path().join("custom-bin");
+        fs::create_dir_all(&bin_sub).unwrap();
+        let exe = bin_sub.join("my-tool");
+        fs::write(&exe, "#!/bin/sh\necho ok\n").unwrap();
+
+        let env = test_env(HostOs::MacOs, &dir);
+        assert_eq!(
+            env.resolve_executable("~/custom-bin/my-tool"),
+            Some(exe.clone())
+        );
+
+        let enriched = env.enriched_path_var_for(&[&exe]);
+        let parts: Vec<PathBuf> = std::env::split_paths(&enriched).collect();
+        assert_eq!(parts[0], bin_sub);
+
+        #[cfg(unix)]
+        {
+            let runner = SystemCommandRunner;
+            let err = runner
+                .run(CommandRequest {
+                    program: PathBuf::from("sh"),
+                    args: vec![
+                        "-c".into(),
+                        "printf '0123456789abcdef0123456789abcdef'".into(),
+                    ],
+                    envs: Vec::new(),
+                    cwd: None,
+                    stdin_data: None,
+                    timeout: Duration::from_secs(5),
+                    cancel: None,
+                    env_context: None,
+                    max_output_bytes: Some(16),
+                })
+                .unwrap_err();
+            assert!(
+                matches!(err, AiError::Process(ref m) if m.contains("byte limit")),
+                "expected byte limit error, got {err:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_sentinel_path_ignores_shell_banner_noise() {
+        let raw = "Welcome to zsh!\n__AI_DOCK_PATH_START__/opt/nvm/bin:/usr/bin__AI_DOCK_PATH_END__\nbye\n";
+        assert_eq!(
+            super::extract_sentinel_path_output(raw),
+            Some("/opt/nvm/bin:/usr/bin")
+        );
     }
 }

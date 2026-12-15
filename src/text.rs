@@ -58,7 +58,11 @@ fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
 /// Strips `\r` progress-rewrite prefixes, ANSI CSI/OSC sequences, and control
 /// characters (except `\t`) from a terminal line.
 pub fn clean_terminal_line(line: &str) -> String {
-    let latest = line.rsplit('\r').next().unwrap_or("");
+    let latest = line
+        .trim_end_matches('\r')
+        .rsplit('\r')
+        .next()
+        .unwrap_or("");
     let mut out = String::with_capacity(latest.len());
     let mut chars = latest.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -91,6 +95,16 @@ pub fn clean_terminal_line(line: &str) -> String {
         }
     }
     out
+}
+
+/// Cleans each line of multi-line terminal output using
+/// [`clean_terminal_line`] while preserving newlines.
+#[cfg(any(test, feature = "cli"))]
+pub fn clean_terminal_text(raw: &str) -> String {
+    raw.lines()
+        .map(clean_terminal_line)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Returns the first non-empty cleaned line bounded by `max_chars` characters.
@@ -193,8 +207,8 @@ fn extract_balanced_json(raw: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::{
-        clean_terminal_line, extract_json_block, first_line_snippet,
-        strip_thinking_from_text,
+        clean_terminal_line, clean_terminal_text, extract_json_block,
+        first_line_snippet, strip_thinking_from_text,
     };
 
     #[test]
@@ -222,6 +236,15 @@ mod tests {
 
         let osc_st = "\x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\";
         assert_eq!(clean_terminal_line(osc_st), "link");
+
+        assert_eq!(
+            clean_terminal_line("kept trailing cr\r"),
+            "kept trailing cr"
+        );
+        assert_eq!(
+            clean_terminal_text("spin\r\x1b[32mone\x1b[0m\r\ntwo\r\n"),
+            "one\ntwo"
+        );
     }
 
     #[test]

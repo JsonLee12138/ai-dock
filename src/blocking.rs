@@ -15,8 +15,8 @@ use crate::provision::{
 };
 use crate::registry::AiRegistry;
 use crate::types::{
-    ConnectionResult, ModelDiscoveryResult, ModelSpeedResult, ProviderProfile,
-    TaskDispatch, TaskResult,
+    AcpAuthStatus, ConnectionResult, ModelDiscoveryResult, ModelSpeedResult,
+    ProbeOptions, ProviderProfile, TaskDispatch, TaskResult,
 };
 
 static SHARED_RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
@@ -121,12 +121,53 @@ impl BlockingAiDock {
         Self::block_on(self.inner.test_connection(profile))
     }
 
+    /// Synchronously tests connectivity to the specified [`ProviderProfile`]
+    /// with custom timeout and cancellation options.
+    pub fn test_connection_with_options(
+        &self,
+        profile: &ProviderProfile,
+        opts: ProbeOptions,
+    ) -> Result<ConnectionResult, AiError> {
+        Self::block_on(self.inner.test_connection_with_options(profile, opts))
+    }
+
     /// Synchronously discovers available models for [`ProviderProfile`].
     pub fn discover_models(
         &self,
         profile: &ProviderProfile,
     ) -> Result<ModelDiscoveryResult, AiError> {
         Self::block_on(self.inner.discover_models(profile))
+    }
+
+    /// Synchronously discovers available models for [`ProviderProfile`] with
+    /// custom timeout and cancellation options.
+    pub fn discover_models_with_options(
+        &self,
+        profile: &ProviderProfile,
+        opts: ProbeOptions,
+    ) -> Result<ModelDiscoveryResult, AiError> {
+        Self::block_on(self.inner.discover_models_with_options(profile, opts))
+    }
+
+    /// Synchronously probes ACP `initialize` capabilities, `authMethods`, and
+    /// session readiness.
+    pub fn probe_acp_auth(
+        &self,
+        profile: &ProviderProfile,
+        opts: ProbeOptions,
+    ) -> Result<AcpAuthStatus, AiError> {
+        Self::block_on(self.inner.probe_acp_auth(profile, opts))
+    }
+
+    /// Synchronously executes ACP `authenticate` for `method_id` and verifies
+    /// `session/new`.
+    pub fn authenticate_acp(
+        &self,
+        profile: &ProviderProfile,
+        method_id: &str,
+        opts: ProbeOptions,
+    ) -> Result<AcpAuthStatus, AiError> {
+        Self::block_on(self.inner.authenticate_acp(profile, method_id, opts))
     }
 
     /// Synchronously benchmarks a list of models concurrently.

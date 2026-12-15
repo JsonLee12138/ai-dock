@@ -9,8 +9,8 @@ use crate::provision::{
 };
 use crate::registry::AiRegistry;
 use crate::types::{
-    ConnectionResult, ModelDiscoveryResult, ModelSpeedResult, ProviderProfile,
-    TaskDispatch, TaskResult,
+    AcpAuthStatus, ConnectionResult, ModelDiscoveryResult, ModelSpeedResult,
+    ProbeOptions, ProviderProfile, TaskDispatch, TaskResult,
 };
 
 /// Unified async AI dock facade over ADK, CLI, and ACP runtimes.
@@ -223,22 +223,42 @@ impl AiDock {
         &self,
         profile: &ProviderProfile,
     ) -> Result<ConnectionResult, AiError> {
+        self.test_connection_with_options(profile, ProbeOptions::default())
+            .await
+    }
+
+    /// Tests connectivity to the specified [`ProviderProfile`] with custom
+    /// timeout and cancellation options.
+    #[allow(
+        clippy::unused_async,
+        reason = "async API contract remains runtime-free when only cli is enabled"
+    )]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "matches public async API signature across all feature sets"
+    )]
+    pub async fn test_connection_with_options(
+        &self,
+        profile: &ProviderProfile,
+        opts: ProbeOptions,
+    ) -> Result<ConnectionResult, AiError> {
+        if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(AiError::Cancelled);
+        }
         match profile {
             ProviderProfile::AdkApi { .. } => {
                 #[cfg(feature = "adk")]
                 {
-                    self.adk.test_connection(&self.registry, profile).await
+                    self.adk
+                        .test_connection(&self.registry, profile, &opts)
+                        .await
                 }
                 #[cfg(not(feature = "adk"))]
                 {
                     Err(AiError::UnsupportedFeature("adk"))
                 }
             }
-            ProviderProfile::Cli {
-                spec_id,
-                command_override,
-                ..
-            } => {
+            ProviderProfile::Cli { .. } => {
                 #[cfg(feature = "cli")]
                 {
                     #[cfg(any(
@@ -249,14 +269,9 @@ impl AiDock {
                     {
                         let cli = self.cli.clone();
                         let registry = self.registry.clone();
-                        let spec_id = spec_id.clone();
-                        let command_override = command_override.clone();
+                        let profile = profile.clone();
                         tokio::task::spawn_blocking(move || {
-                            cli.test_connection(
-                                &registry,
-                                &spec_id,
-                                command_override.as_deref(),
-                            )
+                            cli.test_connection(&registry, &profile, &opts)
                         })
                         .await
                         .map_err(|err| {
@@ -271,23 +286,20 @@ impl AiDock {
                         feature = "blocking"
                     )))]
                     {
-                        self.cli.test_connection(
-                            &self.registry,
-                            spec_id,
-                            command_override.as_deref(),
-                        )
+                        self.cli.test_connection(&self.registry, profile, &opts)
                     }
                 }
                 #[cfg(not(feature = "cli"))]
                 {
-                    let _ = (spec_id, command_override);
                     Err(AiError::UnsupportedFeature("cli"))
                 }
             }
             ProviderProfile::Acp { .. } => {
                 #[cfg(feature = "acp")]
                 {
-                    self.acp.test_connection(&self.registry, profile).await
+                    self.acp
+                        .test_connection(&self.registry, profile, &opts)
+                        .await
                 }
                 #[cfg(not(feature = "acp"))]
                 {
@@ -306,22 +318,42 @@ impl AiDock {
         &self,
         profile: &ProviderProfile,
     ) -> Result<ModelDiscoveryResult, AiError> {
+        self.discover_models_with_options(profile, ProbeOptions::default())
+            .await
+    }
+
+    /// Discovers available models for the specified [`ProviderProfile`] with
+    /// custom timeout and cancellation options.
+    #[allow(
+        clippy::unused_async,
+        reason = "async API contract remains runtime-free when only cli is enabled"
+    )]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "matches public async API signature across all feature sets"
+    )]
+    pub async fn discover_models_with_options(
+        &self,
+        profile: &ProviderProfile,
+        opts: ProbeOptions,
+    ) -> Result<ModelDiscoveryResult, AiError> {
+        if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(AiError::Cancelled);
+        }
         match profile {
             ProviderProfile::AdkApi { .. } => {
                 #[cfg(feature = "adk")]
                 {
-                    self.adk.discover_models(&self.registry, profile).await
+                    self.adk
+                        .discover_models(&self.registry, profile, &opts)
+                        .await
                 }
                 #[cfg(not(feature = "adk"))]
                 {
                     Err(AiError::UnsupportedFeature("adk"))
                 }
             }
-            ProviderProfile::Cli {
-                spec_id,
-                command_override,
-                ..
-            } => {
+            ProviderProfile::Cli { .. } => {
                 #[cfg(feature = "cli")]
                 {
                     #[cfg(any(
@@ -332,14 +364,9 @@ impl AiDock {
                     {
                         let cli = self.cli.clone();
                         let registry = self.registry.clone();
-                        let spec_id = spec_id.clone();
-                        let command_override = command_override.clone();
+                        let profile = profile.clone();
                         tokio::task::spawn_blocking(move || {
-                            cli.discover_models(
-                                &registry,
-                                &spec_id,
-                                command_override.as_deref(),
-                            )
+                            cli.discover_models(&registry, &profile, &opts)
                         })
                         .await
                         .map_err(|err| {
@@ -354,29 +381,83 @@ impl AiDock {
                         feature = "blocking"
                     )))]
                     {
-                        self.cli.discover_models(
-                            &self.registry,
-                            spec_id,
-                            command_override.as_deref(),
-                        )
+                        self.cli.discover_models(&self.registry, profile, &opts)
                     }
                 }
                 #[cfg(not(feature = "cli"))]
                 {
-                    let _ = (spec_id, command_override);
                     Err(AiError::UnsupportedFeature("cli"))
                 }
             }
             ProviderProfile::Acp { .. } => {
                 #[cfg(feature = "acp")]
                 {
-                    self.acp.discover_models(&self.registry, profile).await
+                    self.acp
+                        .discover_models(&self.registry, profile, &opts)
+                        .await
                 }
                 #[cfg(not(feature = "acp"))]
                 {
                     Err(AiError::UnsupportedFeature("acp"))
                 }
             }
+        }
+    }
+
+    /// Probes ACP `initialize` capabilities, `authMethods`, and whether
+    /// `session/new` succeeds without authentication.
+    #[allow(
+        clippy::unused_async,
+        reason = "async API contract remains uniform when acp feature is disabled"
+    )]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "matches public async API signature across all feature sets"
+    )]
+    pub async fn probe_acp_auth(
+        &self,
+        profile: &ProviderProfile,
+        opts: ProbeOptions,
+    ) -> Result<AcpAuthStatus, AiError> {
+        #[cfg(feature = "acp")]
+        {
+            self.acp
+                .probe_acp_auth(&self.registry, profile, &opts)
+                .await
+        }
+        #[cfg(not(feature = "acp"))]
+        {
+            let _ = (profile, opts);
+            Err(AiError::UnsupportedFeature("acp"))
+        }
+    }
+
+    /// Executes ACP `authenticate` for `method_id` (defaulting to a 120s
+    /// timeout for interactive OAuth flows) and verifies `session/new`.
+    #[allow(
+        clippy::unused_async,
+        reason = "async API contract remains uniform when acp feature is disabled"
+    )]
+    #[allow(
+        clippy::needless_pass_by_value,
+        reason = "matches public async API signature across all feature sets"
+    )]
+    pub async fn authenticate_acp(
+        &self,
+        profile: &ProviderProfile,
+        method_id: &str,
+        opts: ProbeOptions,
+    ) -> Result<AcpAuthStatus, AiError> {
+        #[cfg(feature = "acp")]
+        {
+            self.acp
+                .authenticate_acp(&self.registry, profile, method_id, &opts)
+                .await
+        }
+        #[cfg(not(feature = "acp"))]
+        {
+            let _ = (profile, method_id, opts);
+            Err(AiError::UnsupportedFeature("acp"))
         }
     }
 

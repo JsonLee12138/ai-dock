@@ -15,9 +15,9 @@ use ai_dock::{
     ApiPreset, ApiProbeHooks, ApiProtocol, ApiRequestContext, ApiRequestHook,
     AuthContext, CancelToken, CapabilityPolicy, CustomLlmFactory,
     DiscoveredModel, IsolationPolicy, McpServerSpec, ModelSpeedResult,
-    ProviderProfile, SessionMode, SkillInjectionMode, SkillSpec, SubagentSpec,
-    SubagentTarget, TaskDispatch, TaskInput, TaskResult, ToolCallStatus,
-    ToolDef, ToolExecutor,
+    ProbeOptions, ProviderProfile, SessionMode, SkillInjectionMode, SkillSpec,
+    SubagentSpec, SubagentTarget, TaskDispatch, TaskInput, TaskResult,
+    TokenUsage, ToolCallStatus, ToolDef, ToolExecutor,
 };
 use futures::stream;
 use http::{HeaderMap, HeaderValue};
@@ -168,6 +168,9 @@ async fn write_http_response(stream: &mut TcpStream, resp: HttpResp) {
             let _ = stream.flush().await;
         }
     } else {
+        if let Some(delay) = resp.delay_between_chunks {
+            tokio::time::sleep(delay).await;
+        }
         let body: Vec<u8> = resp.chunks.into_iter().flatten().collect();
         let mut head = format!(
             "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n\
@@ -1402,4 +1405,414 @@ async fn double_401_stops_after_one_replay_and_midflight_benchmark_cancels() {
         .await;
     assert!(started.elapsed() < Duration::from_secs(2));
     assert!(speeds.iter().all(|s| !s.ok));
+}
+
+#[tokio::test]
+async fn adk_usage_accumulation_max_output_tokens_and_ollama_fallback() {
+    let openai_bodies: Arc<Mutex<Vec<serde_json::Value>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let openai_bodies_srv = Arc::clone(&openai_bodies);
+    let openai_turn = Arc::new(AtomicUsize::new(0));
+    let openai_turn_srv = Arc::clone(&openai_turn);
+
+    let oai_base = spawn_mock_server(move |req| {
+        if req.method == "POST" && req.path.ends_with("/chat/completions") {
+            let body: serde_json::Value =
+                serde_json::from_str(&req.body).unwrap_or_default();
+            openai_bodies_srv.lock().unwrap().push(body);
+            let turn = openai_turn_srv.fetch_add(1, Ordering::Relaxed);
+            if turn == 0 {
+                // Multi-turn tool call turn 1 with trailing usage chunk after finish_reason
+                let c1 = serde_json::json!({
+                    "id": "cmpl-1",
+                    "object": "chat.completion.chunk",
+                    "choices": [{
+                        "index": 0,
+                        "delta": {
+                            "role": "assistant",
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "call_usage_1",
+                                "type": "function",
+                                "function": { "name": "ping_tool", "arguments": "{}" }
+                            }]
+                        },
+                        "finish_reason": null
+                    }]
+                });
+                let c2 = serde_json::json!({
+                    "id": "cmpl-1",
+                    "object": "chat.completion.chunk",
+                    "choices": [{ "index": 0, "delta": {}, "finish_reason": "tool_calls" }]
+                });
+                let c3 = serde_json::json!({
+                    "id": "cmpl-1",
+                    "object": "chat.completion.chunk",
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": 100,
+                        "completion_tokens": 20,
+                        "total_tokens": 120,
+                        "prompt_tokens_details": { "cached_tokens": 10 },
+                        "completion_tokens_details": { "reasoning_tokens": 4 }
+                    }
+                });
+                return HttpResp::sse(vec![
+                    format!("data: {c1}\n\n"),
+                    format!("data: {c2}\n\n"),
+                    format!("data: {c3}\n\n"),
+                    "data: [DONE]\n\n".into(),
+                ]);
+            }
+            // Turn 2 final answer with trailing usage chunk after finish_reason="stop"
+            let c1 = serde_json::json!({
+                "id": "cmpl-2",
+                "object": "chat.completion.chunk",
+                "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "done" }, "finish_reason": null }]
+            });
+            let c2 = serde_json::json!({
+                "id": "cmpl-2",
+                "object": "chat.completion.chunk",
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+            });
+            let c3 = serde_json::json!({
+                "id": "cmpl-2",
+                "object": "chat.completion.chunk",
+                "choices": [],
+                "usage": {
+                    "prompt_tokens": 180,
+                    "completion_tokens": 40,
+                    "total_tokens": 220,
+                    "prompt_tokens_details": { "cached_tokens": 20 },
+                    "completion_tokens_details": { "reasoning_tokens": 8 }
+                }
+            });
+            return HttpResp::sse(vec![
+                format!("data: {c1}\n\n"),
+                format!("data: {c2}\n\n"),
+                format!("data: {c3}\n\n"),
+                "data: [DONE]\n\n".into(),
+            ]);
+        }
+        HttpResp::json(404, &serde_json::json!({}))
+    })
+    .await;
+
+    let ant_bodies: Arc<Mutex<Vec<serde_json::Value>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let ant_bodies_srv = Arc::clone(&ant_bodies);
+    let ant_base = spawn_mock_server(move |req| {
+        if req.method == "POST" && req.path.ends_with("/v1/messages") {
+            let body: serde_json::Value =
+                serde_json::from_str(&req.body).unwrap_or_default();
+            ant_bodies_srv.lock().unwrap().push(body);
+            let s1 = serde_json::json!({
+                "type": "message_start",
+                "message": {
+                    "id": "msg_u1",
+                    "type": "message",
+                    "role": "assistant",
+                    "model": "claude-sonnet-4-6",
+                    "content": [],
+                    "stop_reason": null,
+                    "stop_sequence": null,
+                    "usage": {
+                        "input_tokens": 50,
+                        "output_tokens": 1,
+                        "cache_read_input_tokens": 15,
+                        "cache_creation_input_tokens": 5
+                    }
+                }
+            });
+            let s2 = serde_json::json!({
+                "type": "content_block_start",
+                "index": 0,
+                "content_block": { "type": "text", "text": "" }
+            });
+            let s3 = serde_json::json!({
+                "type": "content_block_delta",
+                "index": 0,
+                "delta": { "type": "text_delta", "text": "ant ok" }
+            });
+            let s4 =
+                serde_json::json!({ "type": "content_block_stop", "index": 0 });
+            let s5 = serde_json::json!({
+                "type": "message_delta",
+                "delta": { "stop_reason": "end_turn", "stop_sequence": null },
+                "usage": { "output_tokens": 25 }
+            });
+            let s6 = serde_json::json!({ "type": "message_stop" });
+            return HttpResp::sse(vec![
+                format!("event: message_start\ndata: {s1}\n\n"),
+                format!("event: content_block_start\ndata: {s2}\n\n"),
+                format!("event: content_block_delta\ndata: {s3}\n\n"),
+                format!("event: content_block_stop\ndata: {s4}\n\n"),
+                format!("event: message_delta\ndata: {s5}\n\n"),
+                format!("event: message_stop\ndata: {s6}\n\n"),
+            ]);
+        }
+        HttpResp::json(404, &serde_json::json!({}))
+    })
+    .await;
+
+    let ollama_paths: Arc<Mutex<Vec<String>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let ollama_paths_srv = Arc::clone(&ollama_paths);
+    let ollama_base = spawn_mock_server(move |req| {
+        ollama_paths_srv.lock().unwrap().push(req.path.clone());
+        if req.method == "GET" && req.path == "/v1/models" {
+            // Simulate older Ollama or proxy missing /v1/models to trigger /api/tags fallback
+            return HttpResp::json(404, &serde_json::json!({"error": "not found"}));
+        }
+        if req.method == "GET" && req.path == "/api/tags" {
+            return HttpResp::json(
+                200,
+                &serde_json::json!({
+                    "models": [{ "name": "llama3.2:latest" }]
+                }),
+            );
+        }
+        if req.method == "POST" && req.path == "/v1/chat/completions" {
+            let c1 = serde_json::json!({
+                "id": "ol-1",
+                "object": "chat.completion.chunk",
+                "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "ollama ok" }, "finish_reason": null }]
+            });
+            let c2 = serde_json::json!({
+                "id": "ol-1",
+                "object": "chat.completion.chunk",
+                "choices": [{ "index": 0, "delta": {}, "finish_reason": "stop" }]
+            });
+            let c3 = serde_json::json!({
+                "id": "ol-1",
+                "object": "chat.completion.chunk",
+                "choices": [],
+                "usage": { "prompt_tokens": 11, "completion_tokens": 7, "total_tokens": 18 }
+            });
+            return HttpResp::sse(vec![
+                format!("data: {c1}\n\n"),
+                format!("data: {c2}\n\n"),
+                format!("data: {c3}\n\n"),
+                "data: [DONE]\n\n".into(),
+            ]);
+        }
+        HttpResp::json(404, &serde_json::json!({}))
+    })
+    .await;
+
+    let slow_probe_base = spawn_mock_server(|_req| HttpResp {
+        status: 200,
+        content_type: "application/json",
+        extra_headers: Vec::new(),
+        chunks: vec![b"{\"data\":[]}".to_vec()],
+        delay_between_chunks: Some(Duration::from_secs(3)),
+    })
+    .await;
+
+    let dock = AiDock::new(
+        AiRegistry::with_builtins()
+            .with_common_api_presets()
+            .build(),
+    )
+    .unwrap();
+
+    // 1. OpenAICompatible multi-turn tool-call usage accumulation + max_output_tokens
+    let ping_tool = ToolDef::new(
+        "ping_tool",
+        "Ping tool",
+        serde_json::json!({"type": "object", "properties": {}}),
+    )
+    .with_executor(Arc::new(IndexTool {
+        called: Arc::new(AtomicUsize::new(0)),
+    }));
+
+    let oai_compat_profile = ProviderProfile::AdkApi {
+        preset_id: "openai".into(),
+        protocol_override: None,
+        base_url_override: Some(format!("{oai_base}/v1")),
+        api_key: Some("sk-oai".into()),
+        model: Some("gpt-5.2".into()),
+        extra_headers: vec![],
+    };
+    let res_compat = dock
+        .dispatch(
+            &oai_compat_profile,
+            TaskDispatch::new(
+                "oai-compat-usage",
+                "Call ping_tool then answer.",
+            )
+            .with_input(TaskInput::text("go"))
+            .with_in_process_tool(ping_tool)
+            .with_max_output_tokens(1234),
+        )
+        .await
+        .expect("oai compat dispatch");
+    assert_eq!(res_compat.text, "done");
+    assert_eq!(
+        res_compat.usage,
+        Some(TokenUsage {
+            prompt_tokens: 280,
+            completion_tokens: 60,
+            total_tokens: 340,
+            cache_read_tokens: Some(30),
+            cache_creation_tokens: None,
+            thinking_tokens: Some(12),
+        })
+    );
+    {
+        let bodies = openai_bodies.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2);
+        assert_eq!(bodies[0]["stream_options"]["include_usage"], true);
+        let max_tok = bodies[0]
+            .get("max_completion_tokens")
+            .or_else(|| bodies[0].get("max_tokens"))
+            .and_then(serde_json::Value::as_u64);
+        assert_eq!(max_tok, Some(1234));
+    }
+
+    // 2. HookedOpenAiLlm (triggered via extra_headers) single-turn usage & no max_tokens when None
+    openai_bodies.lock().unwrap().clear();
+    let oai_hooked_profile = ProviderProfile::AdkApi {
+        preset_id: "openai".into(),
+        protocol_override: None,
+        base_url_override: Some(format!("{oai_base}/v1")),
+        api_key: Some("sk-oai".into()),
+        model: Some("gpt-5.2".into()),
+        extra_headers: vec![("X-Custom-Header".into(), "1".into())],
+    };
+    let res_hooked = dock
+        .dispatch(
+            &oai_hooked_profile,
+            TaskDispatch::new("oai-hooked-usage", "sys")
+                .with_input(TaskInput::text("hi")),
+        )
+        .await
+        .expect("oai hooked dispatch");
+    assert_eq!(res_hooked.text, "done");
+    assert_eq!(
+        res_hooked.usage,
+        Some(TokenUsage {
+            prompt_tokens: 180,
+            completion_tokens: 40,
+            total_tokens: 220,
+            cache_read_tokens: Some(20),
+            cache_creation_tokens: None,
+            thinking_tokens: Some(8),
+        })
+    );
+    {
+        let bodies = openai_bodies.lock().unwrap().clone();
+        assert_eq!(bodies[0]["stream_options"]["include_usage"], true);
+        assert!(bodies[0].get("max_tokens").is_none());
+    }
+
+    // 3. Anthropic usage + default 8192 + explicit max_output_tokens override
+    let ant_profile = ProviderProfile::AdkApi {
+        preset_id: "anthropic".into(),
+        protocol_override: None,
+        base_url_override: Some(ant_base),
+        api_key: Some("sk-ant".into()),
+        model: Some("claude-sonnet-4-6".into()),
+        extra_headers: vec![],
+    };
+    let ant_default_res = dock
+        .dispatch(
+            &ant_profile,
+            TaskDispatch::new("ant-def", "sys")
+                .with_input(TaskInput::text("hi")),
+        )
+        .await
+        .expect("anthropic default dispatch");
+    assert_eq!(ant_default_res.text, "ant ok");
+    let ant_usage = ant_default_res.usage.expect("anthropic usage");
+    assert!(ant_usage.prompt_tokens >= 50);
+    assert_eq!(ant_usage.completion_tokens, 25);
+    assert_eq!(ant_usage.cache_read_tokens, Some(15));
+    assert_eq!(ant_usage.cache_creation_tokens, Some(5));
+
+    let _ant_custom_res = dock
+        .dispatch(
+            &ant_profile,
+            TaskDispatch::new("ant-max", "sys")
+                .with_input(TaskInput::text("hi"))
+                .with_max_output_tokens(2222),
+        )
+        .await
+        .expect("anthropic custom max tokens dispatch");
+    {
+        let bodies = ant_bodies.lock().unwrap();
+        assert_eq!(bodies[0]["max_tokens"], 8192);
+        assert_eq!(bodies[1]["max_tokens"], 2222);
+    }
+
+    // 4. Ollama base URL without `/v1` auto-normalizes to `/v1` and falls back to `/api/tags`
+    let ollama_profile = ProviderProfile::AdkApi {
+        preset_id: "ollama".into(),
+        protocol_override: None,
+        base_url_override: Some(ollama_base),
+        api_key: None,
+        model: Some("llama3.2:latest".into()),
+        extra_headers: vec![],
+    };
+    let ol_models = dock
+        .discover_models(&ollama_profile)
+        .await
+        .expect("ollama discover_models");
+    assert_eq!(ol_models.models.len(), 1);
+    assert_eq!(ol_models.models[0].id, "llama3.2:latest");
+    let ol_res = dock
+        .dispatch(
+            &ollama_profile,
+            TaskDispatch::new("ollama", "sys")
+                .with_input(TaskInput::text("hi")),
+        )
+        .await
+        .expect("ollama dispatch");
+    assert_eq!(ol_res.text, "ollama ok");
+    assert_eq!(
+        ol_res.usage,
+        Some(TokenUsage {
+            prompt_tokens: 11,
+            completion_tokens: 7,
+            total_tokens: 18,
+            cache_read_tokens: None,
+            cache_creation_tokens: None,
+            thinking_tokens: None,
+        })
+    );
+    {
+        let paths = ollama_paths.lock().unwrap().clone();
+        assert!(paths.contains(&"/v1/models".to_owned()));
+        assert!(paths.contains(&"/api/tags".to_owned()));
+        assert!(paths.contains(&"/v1/chat/completions".to_owned()));
+    }
+
+    // 5. ProbeOptions cancel & timeout on discover_models_with_options
+    let slow_profile = ProviderProfile::AdkApi {
+        preset_id: "openai".into(),
+        protocol_override: None,
+        base_url_override: Some(format!("{slow_probe_base}/v1")),
+        api_key: Some("sk-test".into()),
+        model: None,
+        extra_headers: vec![],
+    };
+    let cancel = CancelToken::new();
+    cancel.cancel();
+    let cancel_err = dock
+        .discover_models_with_options(
+            &slow_profile,
+            ProbeOptions::default().with_cancel(cancel),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cancel_err, AiError::Cancelled));
+
+    let timeout_err = dock
+        .test_connection_with_options(
+            &slow_profile,
+            ProbeOptions::default().with_timeout(Duration::from_millis(80)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(timeout_err, AiError::Timeout(_)));
 }

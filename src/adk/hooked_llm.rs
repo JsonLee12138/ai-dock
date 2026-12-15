@@ -454,6 +454,8 @@ impl Llm for HookedOpenAiLlm {
             let mut finished = false;
             let mut refused = false;
             let mut last_usage: Option<UsageMetadata> = None;
+            let mut pending_finish_reason: Option<FinishReason> = None;
+            let mut emitted_final = false;
             let mut ended = false;
 
             while !ended {
@@ -552,16 +554,21 @@ impl Llm for HookedOpenAiLlm {
                     }
 
                     if payload == "[DONE]" {
-                        if !finished {
+                        if !emitted_final {
                             finished = true;
-                            if tool_calls.is_empty() {
-                                yield LlmResponse {
-                                    usage_metadata: last_usage.take(),
-                                    finish_reason: Some(if refused {
+                            emitted_final = true;
+                            let finish_reason =
+                                pending_finish_reason.take().or(Some(
+                                    if refused {
                                         FinishReason::Refusal
                                     } else {
                                         FinishReason::Stop
-                                    }),
+                                    },
+                                ));
+                            if tool_calls.is_empty() {
+                                yield LlmResponse {
+                                    usage_metadata: last_usage.take(),
+                                    finish_reason,
                                     partial: false,
                                     turn_complete: true,
                                     ..Default::default()
@@ -570,7 +577,7 @@ impl Llm for HookedOpenAiLlm {
                                 yield flush_tool_calls_response(
                                     &mut tool_calls,
                                     last_usage.take(),
-                                    Some(FinishReason::Stop),
+                                    finish_reason,
                                 );
                             }
                         }
@@ -681,32 +688,39 @@ impl Llm for HookedOpenAiLlm {
                             ))?;
                         }
                         finished = true;
-                        let finish_reason = Some(if refused {
+                        pending_finish_reason = Some(if refused {
                             FinishReason::Refusal
                         } else {
                             parse_finish_reason(fr_str)
                         });
-                        if tool_calls.is_empty() {
-                            yield LlmResponse {
-                                usage_metadata: last_usage.take(),
-                                finish_reason,
-                                partial: false,
-                                turn_complete: true,
-                                ..Default::default()
-                            };
-                        } else {
-                            yield flush_tool_calls_response(
-                                &mut tool_calls,
-                                last_usage.take(),
-                                finish_reason,
-                            );
-                        }
                     }
                 }
             }
 
-            if !finished {
-                if tool_calls.is_empty() {
+            if !emitted_final {
+                if finished {
+                    let finish_reason =
+                        pending_finish_reason.take().or(Some(if refused {
+                            FinishReason::Refusal
+                        } else {
+                            FinishReason::Stop
+                        }));
+                    if tool_calls.is_empty() {
+                        yield LlmResponse {
+                            usage_metadata: last_usage.take(),
+                            finish_reason,
+                            partial: false,
+                            turn_complete: true,
+                            ..Default::default()
+                        };
+                    } else {
+                        yield flush_tool_calls_response(
+                            &mut tool_calls,
+                            last_usage.take(),
+                            finish_reason,
+                        );
+                    }
+                } else if tool_calls.is_empty() {
                     Err(AdkError::model(
                         "SSE stream closed before finish_reason or [DONE]",
                     ))?;
@@ -964,6 +978,9 @@ fn build_openai_request_body(
     obj.insert("model".into(), Value::String(model.to_owned()));
     obj.insert("messages".into(), Value::Array(messages));
     obj.insert("stream".into(), Value::Bool(stream));
+    if stream {
+        obj.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
 
     if !req.tools.is_empty() {
         let mut sorted: Vec<(&String, &Value)> = req.tools.iter().collect();

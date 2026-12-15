@@ -27,7 +27,7 @@ use crate::error::AiError;
 #[cfg(feature = "cli")]
 use crate::process::{
     CommandOutput, CommandRequest, CommandRunner, ProcessEnv,
-    SystemCommandRunner,
+    SystemCommandRunner, is_executable_file,
 };
 #[cfg(feature = "cli")]
 use crate::registry::{AiRegistry, CliModelListKind, CliPromptMode, CliSpec};
@@ -35,10 +35,10 @@ use crate::registry::{AiRegistry, CliModelListKind, CliPromptMode, CliSpec};
 use crate::text::first_line_snippet;
 #[cfg(feature = "cli")]
 use crate::types::{
-    AiEvent, AiStage, CapabilityPolicy, ConnectionResult, IsolationPolicy,
-    McpServerSpec, ModelDiscoveryResult, ModelSpeedResult, PermissionPolicy,
-    ProviderProfile, SessionMode, SkillInjectionMode, TaskDispatch, TaskInput,
-    TaskResult,
+    AiEvent, AiStage, CapabilityPolicy, ConnectionResult, DiscoveredModel,
+    IsolationPolicy, McpServerSpec, ModelDiscoveryResult, ModelSpeedResult,
+    PermissionPolicy, ProbeOptions, ProviderProfile, SessionMode,
+    SkillInjectionMode, TaskDispatch, TaskInput, TaskResult,
 };
 
 #[cfg(feature = "cli")]
@@ -71,14 +71,14 @@ impl CliRuntime {
     pub(crate) fn test_connection(
         &self,
         registry: &AiRegistry,
-        spec_id: &str,
-        command_override: Option<&str>,
+        profile: &ProviderProfile,
+        opts: &ProbeOptions,
     ) -> Result<ConnectionResult, AiError> {
-        let env_ctx = ProcessEnv::current();
+        let env_ctx = env_context_for_profile(profile);
         test_connection_with(
             registry,
-            spec_id,
-            command_override,
+            profile,
+            opts,
             &SystemCommandRunner,
             &env_ctx,
         )
@@ -91,15 +91,15 @@ impl CliRuntime {
     pub(crate) fn discover_models(
         &self,
         registry: &AiRegistry,
-        spec_id: &str,
-        command_override: Option<&str>,
+        profile: &ProviderProfile,
+        opts: &ProbeOptions,
     ) -> Result<ModelDiscoveryResult, AiError> {
-        let env_ctx = ProcessEnv::current();
+        let env_ctx = env_context_for_profile(profile);
         let codex_dir = std::env::home_dir().map(|h| h.join(".codex"));
         discover_models_with(
             registry,
-            spec_id,
-            command_override,
+            profile,
+            opts,
             &SystemCommandRunner,
             &env_ctx,
             codex_dir.as_deref(),
@@ -117,7 +117,7 @@ impl CliRuntime {
         model: &str,
         cancel: Option<&CancelToken>,
     ) -> ModelSpeedResult {
-        let env_ctx = ProcessEnv::current();
+        let env_ctx = env_context_for_profile(profile);
         probe_model_with(
             registry,
             profile,
@@ -138,39 +138,132 @@ impl CliRuntime {
         profile: &ProviderProfile,
         task: &TaskDispatch,
     ) -> Result<TaskResult, AiError> {
-        let env_ctx = ProcessEnv::current();
+        let env_ctx = env_context_for_profile(profile);
         dispatch_with(registry, profile, task, &SystemCommandRunner, &env_ctx)
+    }
+}
+
+#[cfg(feature = "cli")]
+fn env_context_for_profile(profile: &ProviderProfile) -> ProcessEnv {
+    let mut env_ctx = ProcessEnv::current();
+    if let ProviderProfile::Cli { env, .. } = profile {
+        let mut extra = Vec::new();
+        for (k, v) in env {
+            if k == "PATH" || (cfg!(windows) && k.eq_ignore_ascii_case("PATH"))
+            {
+                for dir in std::env::split_paths(v) {
+                    if !dir.as_os_str().is_empty() && !extra.contains(&dir) {
+                        extra.push(dir);
+                    }
+                }
+            }
+        }
+        if !extra.is_empty() {
+            env_ctx.extra_dirs.extend(extra);
+        }
+    }
+    env_ctx
+}
+
+#[cfg(feature = "cli")]
+fn validate_cli_token(label: &str, value: &str) -> Result<(), AiError> {
+    if value.chars().any(char::is_control) {
+        return Err(AiError::InvalidConfig(format!(
+            "CLI `{label}` must not contain control characters or newlines"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cli")]
+struct CliProfileRef<'a> {
+    spec_id: &'a str,
+    command_override: Option<&'a str>,
+    working_dir: Option<&'a PathBuf>,
+    env: &'a [(String, String)],
+}
+
+#[cfg(feature = "cli")]
+fn extract_cli_profile(
+    profile: &ProviderProfile,
+) -> Result<CliProfileRef<'_>, AiError> {
+    match profile {
+        ProviderProfile::Cli {
+            spec_id,
+            command_override,
+            working_dir,
+            env,
+            ..
+        } => Ok(CliProfileRef {
+            spec_id,
+            command_override: command_override.as_deref(),
+            working_dir: working_dir.as_ref(),
+            env,
+        }),
+        _ => Err(AiError::InvalidConfig(
+            "CliRuntime requires ProviderProfile::Cli".into(),
+        )),
     }
 }
 
 #[cfg(feature = "cli")]
 fn test_connection_with(
     registry: &AiRegistry,
-    spec_id: &str,
-    command_override: Option<&str>,
+    profile: &ProviderProfile,
+    opts: &ProbeOptions,
     runner: &dyn CommandRunner,
     env_ctx: &ProcessEnv,
 ) -> Result<ConnectionResult, AiError> {
-    let spec = resolve_cli_spec(registry, spec_id)?;
-    let program = resolve_cli_program(spec, command_override, env_ctx)?;
-    let args = if spec.version_args.is_empty() {
-        vec!["--version".to_owned()]
-    } else {
-        spec.version_args.clone()
-    };
+    if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        return Err(AiError::Cancelled);
+    }
+    let p = extract_cli_profile(profile)?;
+    if let Some(cmd) = p.command_override {
+        validate_cli_token("command_override", cmd)?;
+    }
+
+    let spec = resolve_cli_spec(registry, p.spec_id)?;
+    let program = resolve_cli_program(spec, p.command_override, env_ctx)?;
+    let endpoint = program.to_string_lossy().into_owned();
+
+    if spec.version_args.is_empty() {
+        if !is_executable_file(&program) {
+            return Err(AiError::Process(format!(
+                "CLI `{}` target `{endpoint}` is not an executable file",
+                spec.id
+            )));
+        }
+        return Ok(ConnectionResult {
+            ok: true,
+            summary: format!("CLI `{}` ready at {endpoint}", spec.id),
+            endpoint,
+            model_count: None,
+            version: None,
+        });
+    }
 
     let out = runner.run(CommandRequest {
         program: program.clone(),
-        args,
-        envs: Vec::new(),
-        cwd: None,
+        args: spec.version_args.clone(),
+        envs: p.env.to_vec(),
+        cwd: p.working_dir.cloned(),
         stdin_data: None,
-        timeout: Duration::from_secs(10),
-        cancel: None,
+        timeout: opts.timeout.unwrap_or(Duration::from_secs(10)),
+        cancel: opts.cancel.clone(),
         env_context: Some(env_ctx.clone()),
+        max_output_bytes: None,
     })?;
 
     if out.status_code != 0 {
+        if spec.id == "custom" && is_executable_file(&program) {
+            return Ok(ConnectionResult {
+                ok: true,
+                summary: format!("CLI `{}` ready at {endpoint}", spec.id),
+                endpoint,
+                model_count: None,
+                version: None,
+            });
+        }
         return Err(process_exit_error(&program, &out));
     }
 
@@ -181,7 +274,6 @@ fn test_connection_with(
         ver
     };
     let version = (!ver.is_empty()).then_some(ver);
-    let endpoint = program.to_string_lossy().into_owned();
     let summary = match &version {
         Some(v) => format!("CLI `{}` ready at {endpoint}: {v}", spec.id),
         None => format!("CLI `{}` ready at {endpoint}", spec.id),
@@ -197,15 +289,33 @@ fn test_connection_with(
 }
 
 #[cfg(feature = "cli")]
+fn parse_models_for_spec(spec_id: &str, stdout: &str) -> Vec<DiscoveredModel> {
+    match spec_id {
+        "agy" => parsers::parse_agy_models(stdout),
+        "pi" => parsers::parse_pi_models(stdout),
+        "opencode" => parsers::parse_opencode_models(stdout),
+        _ => parsers::parse_generic_models(stdout),
+    }
+}
+
+#[cfg(feature = "cli")]
 fn discover_models_with(
     registry: &AiRegistry,
-    spec_id: &str,
-    command_override: Option<&str>,
+    profile: &ProviderProfile,
+    opts: &ProbeOptions,
     runner: &dyn CommandRunner,
     env_ctx: &ProcessEnv,
     codex_dir: Option<&Path>,
 ) -> Result<ModelDiscoveryResult, AiError> {
-    let spec = resolve_cli_spec(registry, spec_id)?;
+    if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        return Err(AiError::Cancelled);
+    }
+    let p = extract_cli_profile(profile)?;
+    if let Some(cmd) = p.command_override {
+        validate_cli_token("command_override", cmd)?;
+    }
+
+    let spec = resolve_cli_spec(registry, p.spec_id)?;
 
     match &spec.model_list {
         CliModelListKind::CodexModelsCache => {
@@ -224,32 +334,89 @@ fn discover_models_with(
             Ok(ModelDiscoveryResult { models, note })
         }
         CliModelListKind::Subcommand { args } => {
-            let program = resolve_cli_program(spec, command_override, env_ctx)?;
+            let program =
+                resolve_cli_program(spec, p.command_override, env_ctx)?;
+            let timeout = opts.timeout.unwrap_or(Duration::from_secs(15));
             let out = runner.run(CommandRequest {
                 program: program.clone(),
                 args: args.clone(),
-                envs: Vec::new(),
-                cwd: None,
+                envs: p.env.to_vec(),
+                cwd: p.working_dir.cloned(),
                 stdin_data: None,
-                timeout: Duration::from_secs(15),
-                cancel: None,
+                timeout,
+                cancel: opts.cancel.clone(),
                 env_context: Some(env_ctx.clone()),
+                max_output_bytes: None,
             })?;
             if out.status_code != 0 {
                 return Err(process_exit_error(&program, &out));
             }
 
-            let models = match spec.id.as_str() {
-                "agy" => parsers::parse_agy_models(&out.stdout),
-                "pi" => parsers::parse_pi_models(&out.stdout),
-                "opencode" => parsers::parse_opencode_models(&out.stdout),
-                _ => parsers::parse_generic_models(&out.stdout),
-            };
+            let models = parse_models_for_spec(&spec.id, &out.stdout);
             let note = models.is_empty().then(|| {
                 format!(
                     "No models parsed from `{} {}`.",
                     spec.id,
                     args.join(" ")
+                )
+            });
+            Ok(ModelDiscoveryResult { models, note })
+        }
+        CliModelListKind::SubcommandWithFallback {
+            primary_args,
+            fallback_args,
+        } => {
+            let program =
+                resolve_cli_program(spec, p.command_override, env_ctx)?;
+            let timeout = opts.timeout.unwrap_or(Duration::from_secs(15));
+            let primary_out = runner.run(CommandRequest {
+                program: program.clone(),
+                args: primary_args.clone(),
+                envs: p.env.to_vec(),
+                cwd: p.working_dir.cloned(),
+                stdin_data: None,
+                timeout,
+                cancel: opts.cancel.clone(),
+                env_context: Some(env_ctx.clone()),
+                max_output_bytes: None,
+            })?;
+
+            if primary_out.status_code == 0 {
+                let primary_models =
+                    parse_models_for_spec(&spec.id, &primary_out.stdout);
+                if !primary_models.is_empty() {
+                    return Ok(ModelDiscoveryResult {
+                        models: primary_models,
+                        note: None,
+                    });
+                }
+            }
+
+            if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                return Err(AiError::Cancelled);
+            }
+
+            let fallback_out = runner.run(CommandRequest {
+                program: program.clone(),
+                args: fallback_args.clone(),
+                envs: p.env.to_vec(),
+                cwd: p.working_dir.cloned(),
+                stdin_data: None,
+                timeout,
+                cancel: opts.cancel.clone(),
+                env_context: Some(env_ctx.clone()),
+                max_output_bytes: None,
+            })?;
+            if fallback_out.status_code != 0 {
+                return Err(process_exit_error(&program, &fallback_out));
+            }
+
+            let models = parse_models_for_spec(&spec.id, &fallback_out.stdout);
+            let note = models.is_empty().then(|| {
+                format!(
+                    "No models parsed from `{} {}`.",
+                    spec.id,
+                    fallback_args.join(" ")
                 )
             });
             Ok(ModelDiscoveryResult { models, note })
@@ -298,7 +465,7 @@ fn probe_model_with(
             spec_id,
             command_override,
             args_override,
-            model: existing_model,
+            model: _,
             working_dir,
             extra_args,
             env,
@@ -307,7 +474,7 @@ fn probe_model_with(
             command_override: command_override.clone(),
             args_override: args_override.clone(),
             model: if trimmed_model.is_empty() {
-                existing_model.clone()
+                None
             } else {
                 Some(trimmed_model.to_owned())
             },
@@ -394,6 +561,22 @@ fn dispatch_with(
         return Err(AiError::Cancelled);
     }
 
+    let started = Instant::now();
+    if let Some(cmd) = command_override.as_deref() {
+        validate_cli_token("command_override", cmd)?;
+    }
+    if let Some(m) = model.as_deref() {
+        validate_cli_token("model", m)?;
+    }
+    for arg in extra_args {
+        validate_cli_token("extra_args", arg)?;
+    }
+    if let Some(tmpl) = args_override.as_deref() {
+        for arg in tmpl {
+            validate_cli_token("args_override", arg)?;
+        }
+    }
+
     let spec = resolve_cli_spec(registry, spec_id)?;
     let warnings = check_capabilities(spec, task)?;
 
@@ -441,6 +624,7 @@ fn dispatch_with(
         timeout: task.timeout,
         cancel: task.cancel.clone(),
         env_context: Some(env_ctx.clone()),
+        max_output_bytes: None,
     })?;
 
     drop(temp_mcp);
@@ -449,7 +633,13 @@ fn dispatch_with(
         return Err(process_exit_error(&program, &out));
     }
 
-    let parsed = parsers::parse_cli_output(&out.stdout, &spec.output_format);
+    let raw_output =
+        if out.stdout.trim().is_empty() && !out.stderr.trim().is_empty() {
+            &out.stderr
+        } else {
+            &out.stdout
+        };
+    let parsed = parsers::parse_cli_output(raw_output, &spec.output_format);
     if let Some(ref reasoning) = parsed.reasoning
         && !reasoning.is_empty()
     {
@@ -468,6 +658,9 @@ fn dispatch_with(
         warnings,
         session_id: parsed.session_id,
         finish_reason: None,
+        usage: None,
+        latency_ms: u64::try_from(started.elapsed().as_millis())
+            .unwrap_or(u64::MAX),
     })
 }
 
@@ -749,7 +942,7 @@ fn render_task_prompt(task: &TaskDispatch) -> String {
         sections.push(input_text);
     }
 
-    sections.join("\n\n")
+    sections.join("\n\n").replace('\0', "")
 }
 
 #[cfg(feature = "cli")]
@@ -920,9 +1113,9 @@ mod tests {
     };
     use crate::types::{
         AiEvent, AiStage, CapabilityPolicy, InProcessTool, IsolationPolicy,
-        McpServerSpec, PermissionPolicy, ProviderProfile, SkillInjectionMode,
-        SkillSpec, SubagentSpec, TaskDispatch, TaskInput, ToolDef,
-        ToolExecutor,
+        McpServerSpec, PermissionPolicy, ProbeOptions, ProviderProfile,
+        SkillInjectionMode, SkillSpec, SubagentSpec, TaskDispatch, TaskInput,
+        ToolDef, ToolExecutor,
     };
 
     struct DummyTool;
@@ -1045,6 +1238,7 @@ mod tests {
             local_app_data: None,
             app_data: None,
             extra_dirs: vec![bin_dir.path().to_path_buf()],
+            use_login_shell_fallback: false,
         }
     }
 
@@ -1180,10 +1374,19 @@ mod tests {
                 .unwrap();
         assert_eq!(res.warnings.len(), 3);
 
+        let codex_profile = ProviderProfile::Cli {
+            spec_id: "codex".into(),
+            command_override: None,
+            args_override: None,
+            model: None,
+            working_dir: None,
+            extra_args: vec![],
+            env: vec![],
+        };
         let disc = discover_models_with(
             &registry,
-            "codex",
-            None,
+            &codex_profile,
+            &ProbeOptions::default(),
             &runner,
             &env,
             Some(codex_dir.path()),
@@ -1208,15 +1411,37 @@ mod tests {
             .build();
         let runtime = CliRuntime::new();
 
+        let claude_profile = ProviderProfile::Cli {
+            spec_id: "claude".into(),
+            command_override: Some(cmd_str.clone()),
+            args_override: None,
+            model: None,
+            working_dir: None,
+            extra_args: vec![],
+            env: vec![],
+        };
         let conn = runtime
-            .test_connection(&registry, "claude", Some(&cmd_str))
+            .test_connection(
+                &registry,
+                &claude_profile,
+                &ProbeOptions::default(),
+            )
             .unwrap();
         assert!(conn.ok);
         assert_eq!(conn.version.as_deref(), Some("mock-cli 2.1.0"));
 
         for spec_id in ["opencode", "agy", "pi"] {
+            let p = ProviderProfile::Cli {
+                spec_id: spec_id.into(),
+                command_override: Some(cmd_str.clone()),
+                args_override: None,
+                model: None,
+                working_dir: None,
+                extra_args: vec![],
+                env: vec![],
+            };
             let disc = runtime
-                .discover_models(&registry, spec_id, Some(&cmd_str))
+                .discover_models(&registry, &p, &ProbeOptions::default())
                 .unwrap();
             let ids: Vec<&str> =
                 disc.models.iter().map(|m| m.id.as_str()).collect();

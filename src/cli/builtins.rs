@@ -109,8 +109,9 @@ pub(crate) fn builtin_cli_specs() -> Vec<CliSpec> {
             .with_prompt_mode(CliPromptMode::Flag("-p".into()))
             .with_isolation_args(["--no-session"])
             .with_model_flag("--model")
-            .with_model_list(CliModelListKind::Subcommand {
-                args: vec!["--list-models".into()],
+            .with_model_list(CliModelListKind::SubcommandWithFallback {
+                primary_args: vec!["--list-models".into(), "--offline".into()],
+                fallback_args: vec!["--list-models".into()],
             })
             .with_install_hint("npm i -g @mariozechner/pi-coding-agent"),
         CliSpec::new("copilot", "GitHub Copilot CLI", "copilot")

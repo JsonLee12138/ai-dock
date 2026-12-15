@@ -84,10 +84,10 @@ pub use registry::{
     CliOutputFormat, CliPromptMode, CliSpec,
 };
 pub use types::{
-    AiEvent, AiStage, CapabilityPolicy, ConnectionResult, DiscoveredModel,
-    InProcessTool, IsolationPolicy, McpServerSpec, Message,
-    ModelDiscoveryResult, ModelSpeedResult, PermissionPolicy, ProviderProfile,
-    RuntimeKind, SessionMode, SkillInjectionMode, SkillSpec, SubagentSpec,
-    SubagentTarget, TaskDispatch, TaskInput, TaskResult, ToolCallStatus,
-    ToolDef, ToolExecutor,
+    AcpAuthMethod, AcpAuthStatus, AiEvent, AiStage, CapabilityPolicy,
+    ConnectionResult, DiscoveredModel, InProcessTool, IsolationPolicy,
+    McpServerSpec, Message, ModelDiscoveryResult, ModelSpeedResult,
+    PermissionPolicy, ProbeOptions, ProviderProfile, RuntimeKind, SessionMode,
+    SkillInjectionMode, SkillSpec, SubagentSpec, SubagentTarget, TaskDispatch,
+    TaskInput, TaskResult, TokenUsage, ToolCallStatus, ToolDef, ToolExecutor,
 };

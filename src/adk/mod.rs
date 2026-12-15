@@ -39,7 +39,7 @@ use serde_json::Value;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use self::endpoints::{NormalizedEndpoints, normalize_endpoints};
+use self::endpoints::{NormalizedEndpoints, normalize_endpoints_for_preset};
 use self::hooked_llm::{HookedOpenAiConfig, HookedOpenAiLlm, build_header_map};
 use crate::api_preset::{
     ApiAuth, ApiCallContext, ApiProbeHooks, ApiProtocol, ApiRequestHook,
@@ -51,15 +51,16 @@ use crate::registry::AiRegistry;
 use crate::text::strip_thinking_from_text;
 use crate::types::{
     AiEvent, AiStage, CapabilityPolicy, ConnectionResult, InProcessTool,
-    McpServerSpec, ModelDiscoveryResult, ModelSpeedResult, ProviderProfile,
-    SessionMode, SkillInjectionMode, SkillSpec, SubagentSpec, SubagentTarget,
-    TaskDispatch, TaskInput, TaskResult, ToolCallStatus,
+    McpServerSpec, ModelDiscoveryResult, ModelSpeedResult, ProbeOptions,
+    ProviderProfile, SessionMode, SkillInjectionMode, SkillSpec, SubagentSpec,
+    SubagentTarget, TaskDispatch, TaskInput, TaskResult, TokenUsage,
+    ToolCallStatus,
 };
 
 const APP_NAME: &str = "ai-dock";
 const DEFAULT_USER_ID: &str = "user";
 const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_mins(1);
-const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 4096;
+const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 8192;
 
 static TEMP_SKILL_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 static PERSISTENT_SESSION_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -116,18 +117,20 @@ impl AdkRuntime {
         &self,
         registry: &AiRegistry,
         profile: &ProviderProfile,
+        opts: &ProbeOptions,
     ) -> Result<ConnectionResult, AiError> {
         adk_core::ensure_crypto_provider();
-        models::test_connection(&self.http, registry, profile).await
+        models::test_connection(&self.http, registry, profile, opts).await
     }
 
     pub(crate) async fn discover_models(
         &self,
         registry: &AiRegistry,
         profile: &ProviderProfile,
+        opts: &ProbeOptions,
     ) -> Result<ModelDiscoveryResult, AiError> {
         adk_core::ensure_crypto_provider();
-        models::discover_models(&self.http, registry, profile).await
+        models::discover_models(&self.http, registry, profile, opts).await
     }
 
     pub(crate) async fn probe_model(
@@ -158,6 +161,7 @@ impl AdkRuntime {
         let probe_hooks = resolved.probe_hooks.clone();
         let api_key_for_sanitize = resolved.api_key.clone();
 
+        let started = Instant::now();
         let outcome = Box::pin(self.dispatch_inner(
             registry,
             profile,
@@ -169,6 +173,11 @@ impl AdkRuntime {
             acp,
         ))
         .await
+        .map(|mut res| {
+            res.latency_ms = u64::try_from(started.elapsed().as_millis())
+                .unwrap_or(u64::MAX);
+            res
+        })
         .map_err(|err| sanitize_ai_error(err, &api_key_for_sanitize));
 
         if let Some(hooks) = probe_hooks {
@@ -231,7 +240,7 @@ impl AdkRuntime {
                 &session_id,
                 task.cancel.clone(),
                 task.on_event.clone(),
-                None,
+                task.max_output_tokens,
                 false,
             )
             .await?;
@@ -243,6 +252,7 @@ impl AdkRuntime {
                 llm,
                 &task.instruction,
                 task.max_iterations.max(1),
+                task.max_output_tokens,
                 task.timeout
                     .min(DEFAULT_TOOL_TIMEOUT)
                     .max(Duration::from_secs(1)),
@@ -466,6 +476,7 @@ impl AdkRuntime {
             let mut reasoning_parts = Vec::new();
             let mut final_text: Option<String> = None;
             let mut last_finish_reason: Option<String> = None;
+            let mut usage_accum: Option<TokenUsage> = None;
             let mut last_stage = AiStage::Connecting;
             let mut saw_partial_text = false;
             let mut saw_partial_thinking = false;
@@ -572,6 +583,10 @@ impl AdkRuntime {
 
                 let turn_tool_calls = event.tool_calls().len();
                 tool_calls_made += turn_tool_calls;
+                if let Some(ref usage_meta) = event.llm_response.usage_metadata
+                {
+                    accumulate_usage(&mut usage_accum, usage_meta);
+                }
                 if let Some(fr) = event.llm_response.finish_reason {
                     let label = match fr {
                         adk_core::FinishReason::MaxTokens => "max_tokens",
@@ -671,6 +686,8 @@ impl AdkRuntime {
                 )
                 .then(|| session_id.to_owned()),
                 finish_reason: last_finish_reason,
+                usage: usage_accum,
+                latency_ms: 0,
             })
         };
 
@@ -694,6 +711,112 @@ impl AdkRuntime {
         }
 
         res
+    }
+}
+
+fn accumulate_usage(
+    accum: &mut Option<TokenUsage>,
+    meta: &adk_core::UsageMetadata,
+) {
+    let prompt = u64::try_from(meta.prompt_token_count.max(0)).unwrap_or(0);
+    let completion =
+        u64::try_from(meta.candidates_token_count.max(0)).unwrap_or(0);
+    let total_raw = u64::try_from(meta.total_token_count.max(0)).unwrap_or(0);
+    let total = if total_raw == 0 {
+        prompt.saturating_add(completion)
+    } else {
+        total_raw
+    };
+
+    let entry = accum.get_or_insert_with(TokenUsage::default);
+    entry.prompt_tokens = entry.prompt_tokens.saturating_add(prompt);
+    entry.completion_tokens =
+        entry.completion_tokens.saturating_add(completion);
+    entry.total_tokens = entry.total_tokens.saturating_add(total);
+
+    add_opt_usage(
+        &mut entry.cache_read_tokens,
+        meta.cache_read_input_token_count,
+    );
+    add_opt_usage(
+        &mut entry.cache_creation_tokens,
+        meta.cache_creation_input_token_count,
+    );
+    add_opt_usage(&mut entry.thinking_tokens, meta.thinking_token_count);
+}
+
+fn add_opt_usage(target: &mut Option<u64>, raw: Option<i32>) {
+    if let Some(val) = raw
+        && val >= 0
+    {
+        let add = u64::try_from(val).unwrap_or(0);
+        *target = Some(target.unwrap_or(0).saturating_add(add));
+    }
+}
+
+/// Coalesces a trailing `choices: [], usage: {...}` SSE frame into the
+/// preceding final response so `adk-agent` does not stop on `turn_complete`
+/// before consuming token usage.
+struct StreamUsageCoalescingLlm {
+    inner: OpenAICompatible,
+}
+
+#[async_trait]
+impl Llm for StreamUsageCoalescingLlm {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    async fn generate_content(
+        &self,
+        req: adk_core::LlmRequest,
+        stream: bool,
+    ) -> adk_core::Result<adk_core::LlmResponseStream> {
+        if !stream {
+            return self.inner.generate_content(req, false).await;
+        }
+        let mut inner_stream = self.inner.generate_content(req, true).await?;
+        let out = async_stream::try_stream! {
+            let mut held_final: Option<adk_core::LlmResponse> = None;
+            while let Some(item) = inner_stream.next().await {
+                let resp = item?;
+                if let Some(mut held) = held_final.take() {
+                    let is_metadata_only =
+                        resp.content.is_none() && resp.error_message.is_none();
+                    if is_metadata_only {
+                        if let Some(usage) = resp.usage_metadata {
+                            held.usage_metadata = Some(usage);
+                        }
+                        if held.finish_reason.is_none() {
+                            held.finish_reason = resp.finish_reason;
+                        }
+                        held.turn_complete |= resp.turn_complete;
+                        held_final = Some(held);
+                    } else {
+                        yield held;
+                        if !resp.partial
+                            && resp.finish_reason.is_some()
+                            && resp.usage_metadata.is_none()
+                        {
+                            held_final = Some(resp);
+                        } else {
+                            yield resp;
+                        }
+                    }
+                } else if !resp.partial
+                    && resp.finish_reason.is_some()
+                    && resp.usage_metadata.is_none()
+                {
+                    held_final = Some(resp);
+                } else {
+                    yield resp;
+                }
+            }
+            if let Some(held) = held_final {
+                yield held;
+            }
+        };
+        Ok(Box::pin(out))
     }
 }
 
@@ -805,8 +928,12 @@ pub fn resolve_adk_profile(
         )));
     }
     let raw_base = base_url_override.as_deref().or(meta.base_url.as_deref());
-    let endpoints =
-        normalize_endpoints(protocol, raw_base, meta.allow_insecure_http)?;
+    let endpoints = normalize_endpoints_for_preset(
+        &meta.id,
+        protocol,
+        raw_base,
+        meta.allow_insecure_http,
+    )?;
 
     let resolved_key = api_key
         .as_deref()
@@ -934,7 +1061,7 @@ pub async fn build_llm_for_resolved(
                 if disable_retries {
                     client = client.with_retry_config(RetryConfig::disabled());
                 }
-                Ok(Arc::new(client))
+                Ok(Arc::new(StreamUsageCoalescingLlm { inner: client }))
             }
         }
         ApiProtocol::Anthropic => {
@@ -1002,6 +1129,7 @@ async fn build_llm_agent_inner(
     llm: Arc<dyn Llm>,
     instruction: &str,
     max_iterations: u32,
+    max_output_tokens: Option<u32>,
     tool_timeout: Duration,
     in_process_tools: &[InProcessTool],
     mcp_servers: &[McpServerSpec],
@@ -1026,6 +1154,10 @@ async fn build_llm_agent_inner(
         .model(llm)
         .max_iterations(max_iterations)
         .tool_timeout(tool_timeout);
+    if let Some(max_tok) = max_output_tokens {
+        builder = builder
+            .max_output_tokens(i32::try_from(max_tok).unwrap_or(i32::MAX));
+    }
 
     for t in in_process_tools {
         let bridged: Arc<dyn Tool> =
@@ -1132,6 +1264,7 @@ fn build_llm_agent<'a>(
     llm: Arc<dyn Llm>,
     instruction: &'a str,
     max_iterations: u32,
+    max_output_tokens: Option<u32>,
     tool_timeout: Duration,
     in_process_tools: &'a [InProcessTool],
     mcp_servers: &'a [McpServerSpec],
@@ -1160,6 +1293,7 @@ fn build_llm_agent<'a>(
         llm,
         instruction,
         max_iterations,
+        max_output_tokens,
         tool_timeout,
         in_process_tools,
         mcp_servers,
@@ -1234,6 +1368,7 @@ async fn build_subagent_tool(
                 llm,
                 &sub.instruction,
                 max_iterations,
+                None,
                 tool_timeout,
                 &sub.in_process_tools,
                 &sub.mcp_servers,
@@ -1368,7 +1503,13 @@ async fn connect_mcp_servers(
 
                 let mut cmd = tokio::process::Command::new(&prepared.program);
                 cmd.args(&prepared.args);
-                cmd.env("PATH", proc_env.enriched_path_var());
+                cmd.env(
+                    "PATH",
+                    proc_env.enriched_path_var_for(&[
+                        &prepared.program,
+                        &resolved_prog,
+                    ]),
+                );
                 for (k, v) in env {
                     cmd.env(k, v);
                 }

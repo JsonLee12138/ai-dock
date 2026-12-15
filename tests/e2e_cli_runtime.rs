@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use ai_dock::{
     AiDock, AiError, AiEvent, AiRegistry, AiStage, CancelToken,
     CapabilityPolicy, CliOutputFormat, CliPromptMode, CliSpec, InProcessTool,
-    IsolationPolicy, McpServerSpec, PermissionPolicy, ProviderProfile,
-    SkillInjectionMode, SkillSpec, SubagentSpec, TaskDispatch, TaskInput,
-    ToolDef, ToolExecutor,
+    IsolationPolicy, McpServerSpec, PermissionPolicy, ProbeOptions,
+    ProviderProfile, SkillInjectionMode, SkillSpec, SubagentSpec, TaskDispatch,
+    TaskInput, ToolDef, ToolExecutor,
 };
 use tempfile::TempDir;
 
@@ -428,8 +428,8 @@ async fn cli_capability_policy_strict_vs_best_effort_and_cancel_timeout() {
     // CancelToken interruption
     let cancel = CancelToken::new();
     let cancel_trigger = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(80)).await;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
         cancel_trigger.cancel();
     });
     let cancel_task = TaskDispatch::new("cancel", "sys")
@@ -501,8 +501,8 @@ async fn cli_timeout_with_grandchild_pipe_and_midflight_benchmark_cancel() {
     };
     let cancel = CancelToken::new();
     let trigger = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(80)).await;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
         trigger.cancel();
     });
     let bm_start = Instant::now();
@@ -517,4 +517,452 @@ async fn cli_timeout_with_grandchild_pipe_and_midflight_benchmark_cancel() {
         .await;
     assert!(bm_start.elapsed() < Duration::from_secs(2));
     assert!(speeds.iter().all(|s| !s.ok));
+}
+
+#[tokio::test]
+async fn cli_path_env_pi_offline_sanitization_custom_probe_and_limits() {
+    let bin_dir = TempDir::new().expect("bin dir");
+    let trace_dir = TempDir::new().expect("trace dir");
+
+    // 1. Sibling binary (`fake-node`) in the same directory as `sibling-cli`
+    //    plus `profile.env` verification during `test_connection` & `discover_models`.
+    let _fake_node = common::write_mock_executable(
+        bin_dir.path(),
+        "fake-node",
+        "printf 'fake-node 1.0.0\\n'",
+        "echo fake-node 1.0.0",
+    );
+    let sibling_cli = common::write_mock_executable(
+        bin_dir.path(),
+        "sibling-cli",
+        r#"
+if [ "$MY_PROFILE_ENV" != "from-profile" ]; then
+  echo "missing MY_PROFILE_ENV" >&2
+  exit 2
+fi
+if [ "$1" = "--version" ]; then
+  fake-node
+  exit $?
+fi
+if [ "$1" = "models" ]; then
+  fake-node >/dev/null || exit 3
+  printf 'sib-model-1\n'
+  exit 0
+fi
+printf 'sibling ok\n'
+"#,
+        r#"
+if not "%MY_PROFILE_ENV%"=="from-profile" (
+  echo missing MY_PROFILE_ENV 1>&2
+  exit /b 2
+)
+if "%~1"=="--version" (
+  call fake-node.cmd
+  exit /b %ERRORLEVEL%
+)
+if "%~1"=="models" (
+  call fake-node.cmd >nul || exit /b 3
+  echo sib-model-1
+  exit /b 0
+)
+echo sibling ok
+"#,
+    );
+
+    // 2. Mock `pi` supporting `--list-models --offline` or failing `--offline` to test fallback.
+    let pi_stub = common::write_mock_executable(
+        bin_dir.path(),
+        "mock-pi",
+        r#"
+if [ "$1" = "--list-models" ] && [ "$2" = "--offline" ]; then
+  if [ "$PI_FAIL_OFFLINE" = "1" ]; then
+    echo "offline failed" >&2
+    exit 1
+  fi
+  printf 'openai  gpt-offline  128K\n'
+  exit 0
+fi
+if [ "$1" = "--list-models" ]; then
+  printf 'openai  gpt-online-fallback  128K\n'
+  exit 0
+fi
+printf 'pi ok\n'
+"#,
+        r#"
+if "%~1"=="--list-models" if "%~2"=="--offline" (
+  if "%PI_FAIL_OFFLINE%"=="1" (
+    echo offline failed 1>&2
+    exit /b 1
+  )
+  echo openai  gpt-offline  128K
+  exit /b 0
+)
+if "%~1"=="--list-models" (
+  echo openai  gpt-online-fallback  128K
+  exit /b 0
+)
+echo pi ok
+"#,
+    );
+
+    // 3. Mock `custom` CLI that rejects `--version` (must still pass custom `test_connection`),
+    //    cleans ANSI/OSC/trailing-CR plain text, falls back to stderr when stdout empty,
+    //    and records args for `probe_model("")`.
+    let custom_stub = common::write_mock_executable(
+        bin_dir.path(),
+        "mock-custom-cli",
+        r#"
+if [ "$1" = "--version" ]; then
+  echo "unknown flag --version" >&2
+  exit 9
+fi
+if [ -n "$TRACE_ARGS_FILE" ]; then
+  : > "$TRACE_ARGS_FILE"
+  for a in "$@"; do
+    printf '%s\n' "$a" >> "$TRACE_ARGS_FILE"
+  done
+fi
+case "$MOCK_MODE" in
+  ansi_plain)
+    printf 'spinner\r\033[32mline one\033[0m\r\nline two\r\n'
+    printf '\033]0;win\007kept trailing cr\r\n'
+    ;;
+  stderr_only)
+    printf 'stderr fallback answer\n' >&2
+    ;;
+  flood)
+    yes "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" | head -c 5242880
+    ;;
+  sleep)
+    sleep 5
+    ;;
+  *)
+    printf 'ok\n'
+    ;;
+esac
+"#,
+        r#"
+if "%~1"=="--version" (
+  echo unknown flag --version 1>&2
+  exit /b 9
+)
+if defined TRACE_ARGS_FILE (
+  type nul > "%TRACE_ARGS_FILE%"
+  for %%a in (%*) do echo %%~a>> "%TRACE_ARGS_FILE%"
+)
+if "%MOCK_MODE%"=="stderr_only" (
+  echo stderr fallback answer 1>&2
+  exit /b 0
+)
+if "%MOCK_MODE%"=="sleep" (
+  ping -n 6 127.0.0.1 >nul
+  exit /b 0
+)
+echo ok
+"#,
+    );
+
+    let dock =
+        AiDock::new(AiRegistry::with_builtins().build()).expect("AiDock::new");
+
+    // Sibling PATH + profile.env in test_connection & discover_models (using `agy` subcommand `models`)
+    let sibling_profile = ProviderProfile::Cli {
+        spec_id: "agy".into(),
+        command_override: Some(sibling_cli.to_string_lossy().into_owned()),
+        args_override: None,
+        model: None,
+        working_dir: None,
+        extra_args: vec![],
+        env: vec![("MY_PROFILE_ENV".into(), "from-profile".into())],
+    };
+    let conn = dock
+        .test_connection(&sibling_profile)
+        .await
+        .expect("sibling test_connection");
+    assert!(conn.ok);
+    assert_eq!(conn.version.as_deref(), Some("fake-node 1.0.0"));
+    let disc = dock
+        .discover_models(&sibling_profile)
+        .await
+        .expect("sibling discover_models");
+    assert_eq!(disc.models.len(), 1);
+    assert_eq!(disc.models[0].id, "sib-model-1");
+
+    // `pi` --offline primary then fallback
+    let pi_offline_ok = ProviderProfile::Cli {
+        spec_id: "pi".into(),
+        command_override: Some(pi_stub.to_string_lossy().into_owned()),
+        args_override: None,
+        model: None,
+        working_dir: None,
+        extra_args: vec![],
+        env: vec![],
+    };
+    let pi_disc_1 = dock
+        .discover_models(&pi_offline_ok)
+        .await
+        .expect("pi offline primary");
+    assert_eq!(pi_disc_1.models[0].id, "openai/gpt-offline");
+
+    let pi_offline_fail = ProviderProfile::Cli {
+        spec_id: "pi".into(),
+        command_override: Some(pi_stub.to_string_lossy().into_owned()),
+        args_override: None,
+        model: None,
+        working_dir: None,
+        extra_args: vec![],
+        env: vec![("PI_FAIL_OFFLINE".into(), "1".into())],
+    };
+    let pi_disc_2 = dock
+        .discover_models(&pi_offline_fail)
+        .await
+        .expect("pi offline fallback");
+    assert_eq!(pi_disc_2.models[0].id, "openai/gpt-online-fallback");
+
+    // `custom` CLI test_connection:
+    // - script rejecting `--version` still passes if executable
+    // - script supporting `--version` reports version
+    // - CliSpec with empty `version_args` skips `--version` completely
+    let custom_profile = ProviderProfile::Cli {
+        spec_id: "custom".into(),
+        command_override: Some(custom_stub.to_string_lossy().into_owned()),
+        args_override: None,
+        model: None,
+        working_dir: None,
+        extra_args: vec![],
+        env: vec![],
+    };
+    let custom_conn = dock.test_connection(&custom_profile).await.expect(
+        "custom test_connection fallback when --version exits non-zero",
+    );
+    assert!(custom_conn.ok);
+    assert!(custom_conn.version.is_none());
+
+    let custom_with_ver = ProviderProfile::Cli {
+        spec_id: "custom".into(),
+        command_override: Some(sibling_cli.to_string_lossy().into_owned()),
+        args_override: None,
+        model: None,
+        working_dir: None,
+        extra_args: vec![],
+        env: vec![("MY_PROFILE_ENV".into(), "from-profile".into())],
+    };
+    let custom_ver_conn = dock.test_connection(&custom_with_ver).await.expect(
+        "custom test_connection should still report --version when supported",
+    );
+    assert!(custom_ver_conn.ok);
+    assert_eq!(custom_ver_conn.version.as_deref(), Some("fake-node 1.0.0"));
+
+    let no_ver_dock = AiDock::new(
+        AiRegistry::with_builtins()
+            .register_cli_spec(
+                CliSpec::new("no-ver", "No Version", "mock-custom-cli")
+                    .with_version_args(Vec::<String>::new()),
+            )
+            .build(),
+    )
+    .expect("AiDock::new");
+    let no_ver_profile = ProviderProfile::Cli {
+        spec_id: "no-ver".into(),
+        command_override: Some(custom_stub.to_string_lossy().into_owned()),
+        args_override: None,
+        model: None,
+        working_dir: None,
+        extra_args: vec![],
+        env: vec![],
+    };
+    let no_ver_conn = no_ver_dock
+        .test_connection(&no_ver_profile)
+        .await
+        .expect("empty version_args skips --version");
+    assert!(no_ver_conn.ok);
+    assert!(no_ver_conn.version.is_none());
+
+    // Input validation rejects control characters in command_override / model / extra_args
+    let bad_cmd = ProviderProfile::Cli {
+        spec_id: "custom".into(),
+        command_override: Some("bad\ncmd".into()),
+        args_override: None,
+        model: None,
+        working_dir: None,
+        extra_args: vec![],
+        env: vec![],
+    };
+    assert!(matches!(
+        dock.test_connection(&bad_cmd).await,
+        Err(AiError::InvalidConfig(_))
+    ));
+    let bad_model = ProviderProfile::Cli {
+        spec_id: "custom".into(),
+        command_override: Some(custom_stub.to_string_lossy().into_owned()),
+        args_override: None,
+        model: Some("bad\0model".into()),
+        working_dir: None,
+        extra_args: vec![],
+        env: vec![],
+    };
+    assert!(matches!(
+        dock.dispatch(
+            &bad_model,
+            TaskDispatch::new("bad-m", "sys").with_input(TaskInput::text("hi")),
+        )
+        .await,
+        Err(AiError::InvalidConfig(_))
+    ));
+    let bad_extra = ProviderProfile::Cli {
+        spec_id: "custom".into(),
+        command_override: Some(custom_stub.to_string_lossy().into_owned()),
+        args_override: None,
+        model: None,
+        working_dir: None,
+        extra_args: vec!["--ok".into(), "bad\x07flag".into()],
+        env: vec![],
+    };
+    assert!(matches!(
+        dock.dispatch(
+            &bad_extra,
+            TaskDispatch::new("bad-e", "sys").with_input(TaskInput::text("hi")),
+        )
+        .await,
+        Err(AiError::InvalidConfig(_))
+    ));
+
+    // Prompt containing `\0` is sanitized and succeeds
+    let nul_res = dock
+        .dispatch(
+            &custom_profile,
+            TaskDispatch::new("nul-prompt", "sys\0inst")
+                .with_input(TaskInput::text("hello\0world")),
+        )
+        .await
+        .expect("prompt with NUL should succeed after sanitization");
+    assert_eq!(nul_res.text, "ok");
+
+    // PlainText ANSI/OSC/CR cleaning & stderr fallback
+    #[cfg(unix)]
+    {
+        let ansi_profile = ProviderProfile::Cli {
+            spec_id: "custom".into(),
+            command_override: Some(custom_stub.to_string_lossy().into_owned()),
+            args_override: None,
+            model: None,
+            working_dir: None,
+            extra_args: vec![],
+            env: vec![("MOCK_MODE".into(), "ansi_plain".into())],
+        };
+        let ansi_res = dock
+            .dispatch(
+                &ansi_profile,
+                TaskDispatch::new("ansi", "sys")
+                    .with_input(TaskInput::text("hi")),
+            )
+            .await
+            .expect("ansi dispatch");
+        assert_eq!(ansi_res.text, "line one\nline two\nkept trailing cr");
+    }
+
+    let stderr_profile = ProviderProfile::Cli {
+        spec_id: "custom".into(),
+        command_override: Some(custom_stub.to_string_lossy().into_owned()),
+        args_override: None,
+        model: None,
+        working_dir: None,
+        extra_args: vec![],
+        env: vec![("MOCK_MODE".into(), "stderr_only".into())],
+    };
+    let stderr_res = dock
+        .dispatch(
+            &stderr_profile,
+            TaskDispatch::new("stderr", "sys")
+                .with_input(TaskInput::text("hi")),
+        )
+        .await
+        .expect("stderr fallback dispatch");
+    assert_eq!(stderr_res.text, "stderr fallback answer");
+
+    // `probe_model` with empty string does NOT backfill `profile.model`
+    let args_trace = trace_dir.path().join("probe_args.txt");
+    let model_profile = ProviderProfile::Cli {
+        spec_id: "custom".into(),
+        command_override: Some(custom_stub.to_string_lossy().into_owned()),
+        args_override: None,
+        model: Some("should-not-appear".into()),
+        working_dir: None,
+        extra_args: vec![],
+        env: vec![(
+            "TRACE_ARGS_FILE".into(),
+            args_trace.to_string_lossy().into_owned(),
+        )],
+    };
+    let probe_res = dock
+        .benchmark_models(&model_profile, &[String::new()], 1, None, |_| {})
+        .await;
+    assert!(probe_res[0].ok);
+    let traced_args = fs::read_to_string(&args_trace).expect("probe_args.txt");
+    assert!(
+        !traced_args.contains("should-not-appear"),
+        "empty probe model must not fall back to profile.model: {traced_args}"
+    );
+
+    // Output byte limit enforcement (Unix flood > 4 MiB)
+    #[cfg(unix)]
+    {
+        let flood_profile = ProviderProfile::Cli {
+            spec_id: "custom".into(),
+            command_override: Some(custom_stub.to_string_lossy().into_owned()),
+            args_override: None,
+            model: None,
+            working_dir: None,
+            extra_args: vec![],
+            env: vec![("MOCK_MODE".into(), "flood".into())],
+        };
+        let flood_err = dock
+            .dispatch(
+                &flood_profile,
+                TaskDispatch::new("flood", "sys")
+                    .with_input(TaskInput::text("hi")),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(flood_err, AiError::Process(ref m) if m.contains("byte limit")),
+            "expected byte-limit Process error, got {flood_err:?}"
+        );
+    }
+
+    // ProbeOptions cancel & timeout on test_connection_with_options / discover_models_with_options
+    let sleep_conn_profile = ProviderProfile::Cli {
+        spec_id: "agy".into(),
+        command_override: Some(custom_stub.to_string_lossy().into_owned()),
+        args_override: None,
+        model: None,
+        working_dir: None,
+        extra_args: vec![],
+        env: vec![("MOCK_MODE".into(), "sleep".into())],
+    };
+    let cancel = CancelToken::new();
+    let trigger = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(80));
+        trigger.cancel();
+    });
+    let cancel_err = dock
+        .discover_models_with_options(
+            &sleep_conn_profile,
+            ProbeOptions::default()
+                .with_timeout(Duration::from_secs(10))
+                .with_cancel(cancel),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(cancel_err, AiError::Cancelled));
+
+    let timeout_err = dock
+        .discover_models_with_options(
+            &sleep_conn_profile,
+            ProbeOptions::default().with_timeout(Duration::from_millis(80)),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(timeout_err, AiError::Timeout(_)));
 }

@@ -20,7 +20,7 @@ use crate::error::{AiError, sanitize_secret};
 use crate::registry::AiRegistry;
 use crate::types::{
     ConnectionResult, DiscoveredModel, ModelDiscoveryResult, ModelSpeedResult,
-    ProviderProfile,
+    ProbeOptions, ProviderProfile,
 };
 
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
@@ -33,7 +33,12 @@ pub async fn test_connection(
     http: &reqwest::Client,
     registry: &AiRegistry,
     profile: &ProviderProfile,
+    opts: &ProbeOptions,
 ) -> Result<ConnectionResult, AiError> {
+    if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        return Err(AiError::Cancelled);
+    }
+    let timeout = opts.timeout.unwrap_or(MODEL_DISCOVERY_TIMEOUT);
     let resolved = resolve_adk_profile(registry, profile, None)?;
     let ctx = ApiCallContext {
         preset_id: &resolved.preset_id,
@@ -44,7 +49,13 @@ pub async fn test_connection(
     };
 
     if let Some(hooks) = resolved.probe_hooks.as_ref()
-        && let Some(outcome) = hooks.discover_models(&ctx).await
+        && let Some(outcome) = race_cancel(
+            opts.cancel.as_ref(),
+            tokio::time::timeout(timeout, hooks.discover_models(&ctx)),
+        )
+        .await
+        .map_err(|()| AiError::Cancelled)?
+        .map_err(|_| AiError::Timeout(timeout))?
     {
         let models = outcome?;
         let count = models.len();
@@ -57,7 +68,7 @@ pub async fn test_connection(
         });
     }
 
-    match discover_models_http(http, &resolved).await {
+    match discover_models_http(http, &resolved, opts).await {
         Ok(models) => {
             let count = models.len();
             Ok(ConnectionResult {
@@ -77,7 +88,7 @@ pub async fn test_connection(
                 ApiProtocol::OpenAi | ApiProtocol::Anthropic
             ) =>
         {
-            probe_minimal_completion(&resolved).await
+            probe_minimal_completion(&resolved, opts).await
         }
         Err(err) => Err(err),
     }
@@ -87,7 +98,12 @@ pub async fn discover_models(
     http: &reqwest::Client,
     registry: &AiRegistry,
     profile: &ProviderProfile,
+    opts: &ProbeOptions,
 ) -> Result<ModelDiscoveryResult, AiError> {
+    if opts.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+        return Err(AiError::Cancelled);
+    }
+    let timeout = opts.timeout.unwrap_or(MODEL_DISCOVERY_TIMEOUT);
     let resolved = resolve_adk_profile(registry, profile, None)?;
     let ctx = ApiCallContext {
         preset_id: &resolved.preset_id,
@@ -98,13 +114,19 @@ pub async fn discover_models(
     };
 
     if let Some(hooks) = resolved.probe_hooks.as_ref()
-        && let Some(outcome) = hooks.discover_models(&ctx).await
+        && let Some(outcome) = race_cancel(
+            opts.cancel.as_ref(),
+            tokio::time::timeout(timeout, hooks.discover_models(&ctx)),
+        )
+        .await
+        .map_err(|()| AiError::Cancelled)?
+        .map_err(|_| AiError::Timeout(timeout))?
     {
         let models = outcome?;
         return Ok(ModelDiscoveryResult { models, note: None });
     }
 
-    let models = discover_models_http(http, &resolved).await?;
+    let models = discover_models_http(http, &resolved, opts).await?;
     Ok(ModelDiscoveryResult { models, note: None })
 }
 
@@ -231,8 +253,9 @@ async fn apply_protocol_and_preset_auth(
 async fn discover_models_http(
     http: &reqwest::Client,
     resolved: &ResolvedAdkProfile,
+    opts: &ProbeOptions,
 ) -> Result<Vec<DiscoveredModel>, AiError> {
-    let url = if resolved.protocol == ApiProtocol::Gemini
+    let primary_url = if resolved.protocol == ApiProtocol::Gemini
         && !resolved.api_key.is_empty()
         && resolved.auth.is_none()
     {
@@ -248,74 +271,98 @@ async fn discover_models_http(
         resolved.endpoints.models_url.clone()
     };
 
+    match fetch_models_at_url(http, resolved, &primary_url, opts).await {
+        Ok(models) => Ok(models),
+        Err(AiError::Http {
+            status: Some(404), ..
+        }) if resolved.preset_id.eq_ignore_ascii_case("ollama")
+            && resolved.protocol == ApiProtocol::OpenAi =>
+        {
+            let tags_url =
+                format!("{}/api/tags", resolved.endpoints.origin_url);
+            fetch_models_at_url(http, resolved, &tags_url, opts).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+async fn fetch_models_at_url(
+    http: &reqwest::Client,
+    resolved: &ResolvedAdkProfile,
+    url: &str,
+    opts: &ProbeOptions,
+) -> Result<Vec<DiscoveredModel>, AiError> {
+    let timeout = opts.timeout.unwrap_or(MODEL_DISCOVERY_TIMEOUT);
     let base_headers =
         build_header_map(&resolved.default_headers, &resolved.extra_headers)?;
 
-    let mut replayed_401 = false;
-    loop {
-        let mut headers = base_headers.clone();
-        apply_protocol_and_preset_auth(
-            resolved,
-            &resolved.endpoints.models_url,
-            &mut headers,
-        )
-        .await?;
+    let fut = async {
+        let mut replayed_401 = false;
+        loop {
+            let mut headers = base_headers.clone();
+            apply_protocol_and_preset_auth(resolved, url, &mut headers).await?;
 
-        let mut req = http.get(&url).timeout(MODEL_DISCOVERY_TIMEOUT);
-        for (k, v) in &headers {
-            req = req.header(k, v);
-        }
+            let mut req = http.get(url).timeout(timeout);
+            for (k, v) in &headers {
+                req = req.header(k, v);
+            }
 
-        let resp = req.send().await.map_err(|err| {
-            if err.is_timeout() {
-                AiError::Timeout(MODEL_DISCOVERY_TIMEOUT)
-            } else {
-                AiError::Http {
-                    status: err.status().map(|s| s.as_u16()),
-                    message: sanitize_secret(
-                        &err.to_string(),
-                        &resolved.api_key,
-                    ),
+            let resp = req.send().await.map_err(|err| {
+                if err.is_timeout() {
+                    AiError::Timeout(timeout)
+                } else {
+                    AiError::Http {
+                        status: err.status().map(|s| s.as_u16()),
+                        message: sanitize_secret(
+                            &err.to_string(),
+                            &resolved.api_key,
+                        ),
+                    }
                 }
-            }
-        })?;
+            })?;
 
-        let status = resp.status();
-        if !status.is_success() {
-            let code = status.as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            let msg = sanitize_secret(&body, &resolved.api_key);
-            if code == 401
-                && !replayed_401
-                && let Some(ref auth) = resolved.auth
-                && auth.on_unauthorized(401, &msg).await?
-            {
-                replayed_401 = true;
-                continue;
-            }
-            if matches!(code, 401 | 403) {
-                return Err(AiError::Unauthorized {
-                    status: code,
+            let status = resp.status();
+            if !status.is_success() {
+                let code = status.as_u16();
+                let body = resp.text().await.unwrap_or_default();
+                let msg = sanitize_secret(&body, &resolved.api_key);
+                if code == 401
+                    && !replayed_401
+                    && let Some(ref auth) = resolved.auth
+                    && auth.on_unauthorized(401, &msg).await?
+                {
+                    replayed_401 = true;
+                    continue;
+                }
+                if matches!(code, 401 | 403) {
+                    return Err(AiError::Unauthorized {
+                        status: code,
+                        message: msg,
+                    });
+                }
+                return Err(AiError::Http {
+                    status: Some(code),
                     message: msg,
                 });
             }
-            return Err(AiError::Http {
-                status: Some(code),
-                message: msg,
-            });
+
+            let payload: Value =
+                resp.json().await.map_err(|err| AiError::Http {
+                    status: None,
+                    message: sanitize_secret(
+                        &format!("invalid models JSON: {err}"),
+                        &resolved.api_key,
+                    ),
+                })?;
+
+            return Ok(parse_models_payload(resolved.protocol, &payload));
         }
+    };
 
-        let payload: Value =
-            resp.json().await.map_err(|err| AiError::Http {
-                status: None,
-                message: sanitize_secret(
-                    &format!("invalid models JSON: {err}"),
-                    &resolved.api_key,
-                ),
-            })?;
-
-        return Ok(parse_models_payload(resolved.protocol, &payload));
-    }
+    race_cancel(opts.cancel.as_ref(), tokio::time::timeout(timeout, fut))
+        .await
+        .map_err(|()| AiError::Cancelled)?
+        .map_err(|_| AiError::Timeout(timeout))?
 }
 
 fn parse_models_payload(
@@ -372,7 +419,9 @@ fn parse_models_payload(
 
 async fn probe_minimal_completion(
     resolved: &ResolvedAdkProfile,
+    opts: &ProbeOptions,
 ) -> Result<ConnectionResult, AiError> {
+    let timeout = opts.timeout.unwrap_or(MODEL_DISCOVERY_TIMEOUT);
     let model = resolved.model.as_deref().ok_or_else(|| {
         AiError::InvalidConfig("model name is required".into())
     })?;
@@ -380,7 +429,7 @@ async fn probe_minimal_completion(
         resolved,
         model,
         "connection-probe",
-        None,
+        opts.cancel.clone(),
         None,
         Some(1),
         true,
@@ -423,9 +472,13 @@ async fn probe_minimal_completion(
         Ok::<(), AiError>(())
     };
 
-    tokio::time::timeout(MODEL_DISCOVERY_TIMEOUT, probe_fut)
-        .await
-        .map_err(|_| AiError::Timeout(MODEL_DISCOVERY_TIMEOUT))??;
+    race_cancel(
+        opts.cancel.as_ref(),
+        tokio::time::timeout(timeout, probe_fut),
+    )
+    .await
+    .map_err(|()| AiError::Cancelled)?
+    .map_err(|_| AiError::Timeout(timeout))??;
 
     Ok(ConnectionResult {
         ok: true,

@@ -38,6 +38,14 @@ pub enum CliModelListKind {
         /// Arguments passed to the CLI executable.
         args: Vec<String>,
     },
+    /// Invoke the CLI with `primary_args`, falling back to `fallback_args` if
+    /// the primary invocation exits non-zero or produces no models.
+    SubcommandWithFallback {
+        /// Primary arguments tried first (e.g. `["--list-models", "--offline"]`).
+        primary_args: Vec<String>,
+        /// Fallback arguments used when primary fails or yields no models.
+        fallback_args: Vec<String>,
+    },
     /// Read `~/.codex/models_cache.json`.
     CodexModelsCache,
 }
