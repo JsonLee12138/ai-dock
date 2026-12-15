@@ -1,0 +1,158 @@
+[package]
+name = "ai-dock"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["Json Lee <lijunsong2@gmail.com>"]
+license = "MIT"
+description = "Unified Rust AI runtime dock converging ADK, ACP, and headless CLI agents with isolated task dispatch, local tool detection, and MCP/Skills provisioning."
+homepage = "https://github.com/JsonLee12138/ai-dock"
+repository = "https://github.com/JsonLee12138/ai-dock"
+documentation = "https://docs.rs/ai-dock"
+readme = "README.md"
+keywords = ["ai", "agent", "acp", "adk", "mcp"]
+categories = ["api-bindings", "asynchronous", "command-line-interface", "development-tools"]
+exclude = [".github/*", "README.zh-CN.md"]
+
+[package.metadata.docs.rs]
+all-features = true
+
+[features]
+default = ["adk", "cli", "acp"]
+adk = [
+    "dep:adk-core",
+    "dep:adk-model",
+    "dep:adk-agent",
+    "dep:adk-runner",
+    "dep:adk-session",
+    "dep:adk-skill",
+    "dep:adk-tool",
+    "dep:reqwest",
+    "dep:tokio",
+    "tokio/net",
+    "tokio/time",
+    "tokio/sync",
+    "tokio/process",
+    "tokio/io-util",
+    "dep:tokio-util",
+    "dep:futures",
+    "dep:async-trait",
+    "dep:async-stream",
+    "dep:url",
+    "dep:http",
+]
+adk-mcp = ["adk", "adk-tool/mcp", "adk-tool/http-transport"]
+cli = []
+acp = [
+    "dep:agent-client-protocol",
+    "dep:tokio",
+    "tokio/time",
+    "tokio/sync",
+    "tokio/process",
+    "tokio/io-util",
+    "dep:tokio-util",
+    "tokio-util/compat",
+    "dep:futures",
+]
+blocking = ["dep:tokio"]
+
+[dependencies]
+# Always-present lightweight pure-Rust primitives
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+toml_edit = "0.22"
+zeroize = { version = "1", features = ["derive"] }
+
+# ADK runtime (feature = "adk")
+adk-agent = { version = "3.0.0", default-features = false, features = ["skills", "skills-progressive-disclosure"], optional = true }
+adk-core = { version = "3.0.0", features = ["rustls"], optional = true }
+adk-model = { version = "3.0.0", default-features = false, features = ["openai", "anthropic", "gemini"], optional = true }
+adk-runner = { version = "3.0.0", default-features = false, features = ["skills", "context-compaction"], optional = true }
+adk-session = { version = "3.0.0", default-features = false, optional = true }
+adk-skill = { version = "3.0.0", default-features = false, features = ["progressive-disclosure"], optional = true }
+adk-tool = { version = "3.0.0", default-features = false, optional = true }
+async-stream = { version = "0.3", optional = true }
+async-trait = { version = "0.1", optional = true }
+futures = { version = "0.3", default-features = false, features = ["std"], optional = true }
+http = { version = "1", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls"], optional = true }
+url = { version = "2", optional = true }
+
+# ACP runtime (feature = "acp")
+agent-client-protocol = { version = "5.9.0", default-features = false, optional = true }
+tokio-util = { version = "0.7", default-features = false, optional = true }
+
+# Shared async runtime (blocking keeps only rt + rt-multi-thread; adk/acp add io/net/sync/time/process)
+tokio = { version = "1", default-features = false, features = [
+    "rt",
+    "rt-multi-thread",
+], optional = true }
+
+[[test]]
+name = "e2e_registry_and_presets"
+path = "tests/e2e_registry_and_presets.rs"
+
+[[test]]
+name = "e2e_local_detection"
+path = "tests/e2e_local_detection.rs"
+
+[[test]]
+name = "e2e_env_provisioner"
+path = "tests/e2e_env_provisioner.rs"
+
+[[test]]
+name = "e2e_adk_runtime"
+path = "tests/e2e_adk_runtime.rs"
+required-features = ["adk"]
+
+[[test]]
+name = "e2e_cli_runtime"
+path = "tests/e2e_cli_runtime.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "e2e_acp_runtime"
+path = "tests/e2e_acp_runtime.rs"
+harness = false
+required-features = ["acp"]
+
+[[test]]
+name = "e2e_blocking_facade"
+path = "tests/e2e_blocking_facade.rs"
+required-features = ["blocking"]
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tempfile = "3"
+futures = "0.3"
+http = "1"
+async-trait = "0.1"
+adk-core = "3.0.0"
+
+[lints.rust]
+unsafe_code = "deny"
+unused_lifetimes = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+missing_debug_implementations = "warn"
+rust_2018_idioms = { level = "deny", priority = -1 }
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+must_use_candidate = "allow"
+struct_excessive_bools = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_lossless = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+option_if_let_else = "allow"
+multiple_crate_versions = "allow"
