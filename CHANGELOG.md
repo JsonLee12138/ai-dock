@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-25
+
+### Added
+
+- `ProvisionTarget::app` for desktop-only agent apps such as WorkBuddy (`~/.workbuddy/mcp.json`, `~/.workbuddy/skills/`).
+- Pure-Rust JSONC comment and trailing-comma stripper (`strip_jsonc`), Vibe TOML array-of-tables (`[[mcp_servers]]`) adapter, and comment-preserving Goose YAML (`extensions:`) adapter.
+- Built-in CLI specs for `cline` and `vibe`, built-in ACP specs for `droid` and `amp`, and `--strict-mcp-config` for isolated Claude CLI invocations with ephemeral MCP configs.
+- Pinned `rust-toolchain.toml` (`1.100.1`), `clippy.toml`, `lefthook.yml`, and strict anti-slop / `#[expect]`-only Clippy lint gates.
+
+### Changed
+
+- Split `codebuddy` (`~/.codebuddy/.mcp.json`, `~/.codebuddy/skills/`, canonical ACP ID `"codebuddy"` keeping `"workbuddy"` alias) from `workbuddy` (`~/.workbuddy/mcp.json`, `~/.workbuddy/skills/`) with zero legacy fallback paths (Fixes #1).
+- Updated built-in provisioning paths, MCP schemas, and CLI/ACP specs to latest official docs: `kimi` (`~/.kimi-code/`), `opencode` V2 (`mcp.servers.<name>`, no `enabled`, `.jsonc` support), `trae` (`~/.trae/traecli.toml`, `exec`), `agy` (`~/.gemini/config/`, `acp --process-per-session`), `cline` (`~/.cline/data/settings/cline_mcp_settings.json`, `streamableHttp`), `gemini`/`qwen` (`httpUrl`), `copilot` (`type` + `tools: ["*"]`), `pi` (`~/.pi/agent/`), `droid` (`~/.factory/`), `auggie` (`~/.augment/`), `amp` (`amp.mcpServers`, `~/.config/agents/skills/`, `@ampcode/cli`), `goose` (`config.yaml`, `~/.agents/skills/`), `vibe` (`~/.vibe/`), `iflow` (EOL warning), and `aider` (warning without creating invalid `~/.aider/skills/`).
+- Aligned `SKILL.md` frontmatter `name:` with directory name (preventing double `{namespace}-` prefix) and added YAML scalar escaping/unescaping for `description:`.
+- Raised MSRV (`rust-version`) to `1.100.1`, removed unused `zeroize` dependency, tightened internal visibility, eliminated all `#[allow(...)]` attributes and production `.expect()`/indexing shortcuts, and consolidated redundant inline unit tests into boundary E2E suites.
+
 ## [0.2.0] - 2026-12-16
 
 ### Added
