@@ -1,10 +1,5 @@
 //! Output and model-list parsers for headless CLI tools.
 
-#![allow(
-    dead_code,
-    reason = "consumed by CliRuntime and wired into AiDock in B6"
-)]
-
 use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
@@ -20,7 +15,7 @@ use crate::types::DiscoveredModel;
 
 /// Structured outcome parsed from a headless CLI invocation's stdout.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ParsedCliOutput {
+pub(super) struct ParsedCliOutput {
     pub text: String,
     pub reasoning: Option<String>,
     pub session_id: Option<String>,
@@ -29,7 +24,7 @@ pub struct ParsedCliOutput {
 
 /// Parses CLI stdout according to [`CliOutputFormat`], stripping `<think>`
 /// blocks into `reasoning`.
-pub fn parse_cli_output(
+pub(super) fn parse_cli_output(
     raw: &str,
     format: &CliOutputFormat,
 ) -> ParsedCliOutput {
@@ -345,7 +340,7 @@ fn push_unique_model(
 }
 
 /// Parses `agy models` stdout into deduplicated [`DiscoveredModel`] entries.
-pub fn parse_agy_models(raw: &str) -> Vec<DiscoveredModel> {
+pub(super) fn parse_agy_models(raw: &str) -> Vec<DiscoveredModel> {
     let mut models = Vec::new();
     let mut seen = HashSet::new();
 
@@ -408,7 +403,7 @@ pub fn parse_agy_models(raw: &str) -> Vec<DiscoveredModel> {
 
 /// Parses `opencode models` stdout into deduplicated [`DiscoveredModel`]
 /// entries.
-pub fn parse_opencode_models(raw: &str) -> Vec<DiscoveredModel> {
+pub(super) fn parse_opencode_models(raw: &str) -> Vec<DiscoveredModel> {
     let mut models = Vec::new();
     let mut seen = HashSet::new();
 
@@ -453,7 +448,7 @@ pub fn parse_opencode_models(raw: &str) -> Vec<DiscoveredModel> {
 
 /// Parses `pi --list-models` tabular stdout (or single-column model lists) into
 /// [`DiscoveredModel`] entries.
-pub fn parse_pi_models(raw: &str) -> Vec<DiscoveredModel> {
+pub(super) fn parse_pi_models(raw: &str) -> Vec<DiscoveredModel> {
     let mut models = Vec::new();
     let mut seen = HashSet::new();
 
@@ -469,35 +464,32 @@ pub fn parse_pi_models(raw: &str) -> Vec<DiscoveredModel> {
         }
 
         let cols: Vec<&str> = trimmed.split_whitespace().collect();
-        if cols.len() == 1 {
-            let token = cols[0];
-            if !token.eq_ignore_ascii_case("model")
-                && !token.eq_ignore_ascii_case("models")
-                && !token.eq_ignore_ascii_case("provider")
-                && is_plausible_model_id(token)
-            {
-                let provider = token
-                    .split_once('/')
-                    .map(|(p, _)| p.to_owned())
-                    .filter(|p| !p.is_empty());
-                push_unique_model(
-                    &mut models,
-                    &mut seen,
-                    DiscoveredModel {
-                        id: token.to_owned(),
-                        label: token.to_owned(),
-                        provider,
-                    },
-                );
+        let (provider, model_name) = match cols.as_slice() {
+            [token] => {
+                if !token.eq_ignore_ascii_case("model")
+                    && !token.eq_ignore_ascii_case("models")
+                    && !token.eq_ignore_ascii_case("provider")
+                    && is_plausible_model_id(token)
+                {
+                    let provider = token
+                        .split_once('/')
+                        .map(|(p, _)| p.to_owned())
+                        .filter(|p| !p.is_empty());
+                    push_unique_model(
+                        &mut models,
+                        &mut seen,
+                        DiscoveredModel {
+                            id: (*token).to_owned(),
+                            label: (*token).to_owned(),
+                            provider,
+                        },
+                    );
+                }
+                continue;
             }
-            continue;
-        }
-        if cols.len() < 2 {
-            continue;
-        }
-
-        let provider = cols[0];
-        let model_name = cols[1];
+            [provider, model_name, ..] => (*provider, *model_name),
+            [] => continue,
+        };
         if provider.eq_ignore_ascii_case("provider")
             && model_name.eq_ignore_ascii_case("model")
         {
@@ -531,7 +523,7 @@ pub fn parse_pi_models(raw: &str) -> Vec<DiscoveredModel> {
 }
 
 /// Generic line-oriented model-list parser for custom CLI subcommands.
-pub fn parse_generic_models(raw: &str) -> Vec<DiscoveredModel> {
+pub(super) fn parse_generic_models(raw: &str) -> Vec<DiscoveredModel> {
     parse_agy_models(raw)
 }
 
@@ -571,7 +563,7 @@ fn parse_codex_config_toml(raw: &str) -> (Option<String>, Option<String>) {
 }
 
 /// Parses Codex `models_cache.json` or custom `model_catalog_json` payload.
-pub fn parse_codex_models_json(raw: &str) -> Vec<DiscoveredModel> {
+pub(super) fn parse_codex_models_json(raw: &str) -> Vec<DiscoveredModel> {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         return Vec::new();
     };
@@ -631,7 +623,9 @@ pub fn parse_codex_models_json(raw: &str) -> Vec<DiscoveredModel> {
 
 /// Reads Codex models safely from `~/.codex` without launching the interactive
 /// TUI.
-pub fn discover_codex_models_in_dir(codex_dir: &Path) -> Vec<DiscoveredModel> {
+pub(super) fn discover_codex_models_in_dir(
+    codex_dir: &Path,
+) -> Vec<DiscoveredModel> {
     let config_raw =
         fs::read_to_string(codex_dir.join("config.toml")).unwrap_or_default();
     let (default_model, catalog_opt) = parse_codex_config_toml(&config_raw);

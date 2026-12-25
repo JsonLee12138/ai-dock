@@ -2,6 +2,7 @@
 
 mod common;
 
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ai_dock::{
@@ -10,20 +11,33 @@ use ai_dock::{
 };
 use tempfile::TempDir;
 
+fn write_version_stub(
+    dir: &Path,
+    base_name: &str,
+    version_line: &str,
+) -> PathBuf {
+    let unix_body = format!("printf '%s\\n' '{version_line}'");
+    let windows_body = format!("echo {version_line}");
+    common::write_mock_executable(dir, base_name, &unix_body, &windows_body)
+}
+
+fn write_sleeping_stub(dir: &Path, base_name: &str) -> PathBuf {
+    let unix_body = "sleep 5\nprintf '%s\\n' 'late'";
+    let windows_body = "ping -n 6 127.0.0.1 >nul\r\necho late";
+    common::write_mock_executable(dir, base_name, unix_body, windows_body)
+}
+
 #[tokio::test]
 async fn detects_installed_needs_adapter_not_found_and_version_toggle() {
     let bin_dir = TempDir::new().expect("temp dir");
-    let alpha_path = common::write_version_stub(
-        bin_dir.path(),
-        "ai-dock-alpha",
-        "alpha-cli 3.2.1",
-    );
-    let base_cli_path = common::write_version_stub(
+    let alpha_path =
+        write_version_stub(bin_dir.path(), "ai-dock-alpha", "alpha-cli 3.2.1");
+    let base_cli_path = write_version_stub(
         bin_dir.path(),
         "ai-dock-base-cli",
         "base-cli 1.0.0",
     );
-    let comm_base_path = common::write_version_stub(
+    let comm_base_path = write_version_stub(
         bin_dir.path(),
         "ai-dock-comm-base",
         "comm-base 0.4.0",
@@ -168,7 +182,7 @@ async fn detects_installed_needs_adapter_not_found_and_version_toggle() {
     }
 
     // Installing the adapter binary transitions NeedsAdapter -> Installed.
-    let adapter_path = common::write_version_stub(
+    let adapter_path = write_version_stub(
         bin_dir.path(),
         "ai-dock-official-acp",
         "official-acp 0.9.0",
@@ -192,12 +206,10 @@ async fn detects_installed_needs_adapter_not_found_and_version_toggle() {
 #[tokio::test]
 async fn detects_builtin_tools_via_extra_paths_and_respects_cancel_token() {
     let bin_dir = TempDir::new().expect("temp dir");
-    let kimi_path =
-        common::write_version_stub(bin_dir.path(), "kimi", "kimi 1.5.0");
-    let trae_path =
-        common::write_version_stub(bin_dir.path(), "traecli", "trae 2.0.0");
+    let kimi_path = write_version_stub(bin_dir.path(), "kimi", "kimi 1.5.0");
+    let trae_path = write_version_stub(bin_dir.path(), "traecli", "trae 2.0.0");
     let qoder_path =
-        common::write_version_stub(bin_dir.path(), "qodercli", "qoder 0.8.1");
+        write_version_stub(bin_dir.path(), "qodercli", "qoder 0.8.1");
 
     let dock =
         AiDock::new(AiRegistry::with_builtins().build()).expect("AiDock::new");
@@ -261,7 +273,7 @@ async fn detects_builtin_tools_via_extra_paths_and_respects_cancel_token() {
 
     // Pre-cancelled token short-circuits without running slow `--version`.
     let slow_dir = TempDir::new().expect("slow dir");
-    common::write_sleeping_stub(slow_dir.path(), "ai-dock-slow");
+    write_sleeping_stub(slow_dir.path(), "ai-dock-slow");
     let slow_reg = AiRegistry::empty()
         .register_cli_spec(CliSpec::new("slow", "Slow CLI", "ai-dock-slow"))
         .build();
@@ -286,5 +298,41 @@ async fn detects_builtin_tools_via_extra_paths_and_respects_cancel_token() {
     assert!(
         cancelled_reports.is_empty()
             || matches!(cancelled_reports[0].status, InstallStatus::NotFound)
+    );
+
+    // Empty `version_args` opts out of version probing even when `check_version: true`.
+    let no_ver_dir = TempDir::new().expect("no_ver dir");
+    let no_ver_path =
+        write_sleeping_stub(no_ver_dir.path(), "ai-dock-no-ver-args");
+    let no_ver_reg = AiRegistry::empty()
+        .register_cli_spec({
+            let mut spec =
+                CliSpec::new("no-ver", "No Ver CLI", "ai-dock-no-ver-args");
+            spec.version_args.clear();
+            spec
+        })
+        .build();
+    let no_ver_dock = AiDock::new(no_ver_reg).expect("no_ver dock");
+    let no_ver_started = Instant::now();
+    let no_ver_reports = no_ver_dock
+        .detect_cli_tools(DetectOptions {
+            check_version: true,
+            concurrency: 1,
+            extra_paths: vec![no_ver_dir.path().to_path_buf()],
+            cancel: None,
+            timeout: Duration::from_secs(5),
+        })
+        .await;
+    assert!(
+        no_ver_started.elapsed() < Duration::from_secs(2),
+        "empty version_args must skip running the stub"
+    );
+    assert_eq!(no_ver_reports.len(), 1);
+    assert_eq!(
+        no_ver_reports[0].status,
+        InstallStatus::Installed {
+            path: no_ver_path,
+            version: None,
+        }
     );
 }

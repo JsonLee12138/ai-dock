@@ -3,7 +3,9 @@
 /// Extracts `<think>...</think>` blocks (including unclosed trailing blocks)
 /// from `input`, returning `(cleaned_text, extracted_reasoning)`.
 #[cfg(any(test, feature = "cli", feature = "acp", feature = "adk"))]
-pub fn strip_thinking_from_text(input: &str) -> (String, Option<String>) {
+pub(crate) fn strip_thinking_from_text(
+    input: &str,
+) -> (String, Option<String>) {
     let mut clean = String::with_capacity(input.len());
     let mut reasoning = Vec::new();
     let mut rest = input;
@@ -57,7 +59,7 @@ fn find_ascii_ci(haystack: &str, needle: &str) -> Option<usize> {
 
 /// Strips `\r` progress-rewrite prefixes, ANSI CSI/OSC sequences, and control
 /// characters (except `\t`) from a terminal line.
-pub fn clean_terminal_line(line: &str) -> String {
+pub(crate) fn clean_terminal_line(line: &str) -> String {
     let latest = line
         .trim_end_matches('\r')
         .rsplit('\r')
@@ -100,7 +102,7 @@ pub fn clean_terminal_line(line: &str) -> String {
 /// Cleans each line of multi-line terminal output using
 /// [`clean_terminal_line`] while preserving newlines.
 #[cfg(any(test, feature = "cli"))]
-pub fn clean_terminal_text(raw: &str) -> String {
+pub(crate) fn clean_terminal_text(raw: &str) -> String {
     raw.lines()
         .map(clean_terminal_line)
         .collect::<Vec<_>>()
@@ -108,7 +110,7 @@ pub fn clean_terminal_text(raw: &str) -> String {
 }
 
 /// Returns the first non-empty cleaned line bounded by `max_chars` characters.
-pub fn first_line_snippet(text: &str, max_chars: usize) -> String {
+pub(crate) fn first_line_snippet(text: &str, max_chars: usize) -> String {
     let line = text
         .lines()
         .map(clean_terminal_line)
@@ -128,7 +130,7 @@ pub fn first_line_snippet(text: &str, max_chars: usize) -> String {
 /// Extracts a fenced ```` ```json ... ``` ```` block or the first balanced
 /// `{...}` / `[...]` JSON substring from `raw`.
 #[cfg(any(test, feature = "cli"))]
-pub fn extract_json_block(raw: &str) -> Option<&str> {
+pub(crate) fn extract_json_block(raw: &str) -> Option<&str> {
     if let Some(fenced) = extract_fenced_json(raw) {
         return Some(fenced);
     }

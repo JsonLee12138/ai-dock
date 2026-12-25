@@ -3,10 +3,6 @@
 pub mod builtins;
 
 #[cfg(feature = "acp")]
-#[allow(
-    dead_code,
-    reason = "wired into AiDock and AdkRuntime in Stage 2 (B5/B6)"
-)]
 mod runtime {
     use std::collections::HashMap;
     use std::fmt;
@@ -210,7 +206,7 @@ mod runtime {
     /// ACP JSON-RPC 2.0 stdio runtime with `OneShot` execution and
     /// `Persistent` session pooling.
     #[derive(Clone, Default)]
-    pub struct AcpRuntime {
+    pub(crate) struct AcpRuntime {
         pool: Arc<AsyncMutex<HashMap<String, PersistentSessionEntry>>>,
         spawn_gates: Arc<AsyncMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
         next_gen: Arc<AtomicU64>,
@@ -302,11 +298,10 @@ mod runtime {
             )
             .await?;
 
-            let models = sess_resp
-                .config_options
-                .as_deref()
-                .map(|opts| extract_models_from_config(opts, &launch.spec.id))
-                .unwrap_or_default();
+            let models =
+                sess_resp.config_options.as_deref().map_or_default(|opts| {
+                    extract_models_from_config(opts, &launch.spec.id)
+                });
 
             let note = if models.is_empty() {
                 let agent_name = init_resp
@@ -324,10 +319,6 @@ mod runtime {
             Ok(ModelDiscoveryResult { models, note })
         }
 
-        #[allow(
-            clippy::unused_self,
-            reason = "uniform runtime method signature across AcpRuntime"
-        )]
         pub(crate) async fn probe_acp_auth(
             &self,
             registry: &AiRegistry,
@@ -357,10 +348,6 @@ mod runtime {
             .await
         }
 
-        #[allow(
-            clippy::unused_self,
-            reason = "uniform runtime method signature across AcpRuntime"
-        )]
         pub(crate) async fn authenticate_acp(
             &self,
             registry: &AiRegistry,
@@ -614,10 +601,6 @@ mod runtime {
             Ok(())
         }
 
-        #[allow(
-            clippy::unused_self,
-            reason = "kept as method on AcpRuntime for symmetry with persistent"
-        )]
         async fn dispatch_oneshot(
             &self,
             launch: &ResolvedLaunch,
@@ -791,7 +774,7 @@ mod runtime {
             }
         }
 
-        #[allow(
+        #[expect(
             clippy::too_many_arguments,
             reason = "pooled session dispatch carries key, ttl, launch, cwd, mcp, env, turn"
         )]
@@ -952,7 +935,7 @@ mod runtime {
             }
         }
 
-        #[allow(
+        #[expect(
             clippy::too_many_arguments,
             reason = "internal helper passing session parameters to spawn"
         )]
@@ -1073,7 +1056,7 @@ mod runtime {
         }
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "spawns persistent ACP driver and optional idle reaper"
     )]
@@ -1226,7 +1209,7 @@ mod runtime {
         }
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "background driver owns child lifecycle and session turn loop"
     )]
@@ -2269,7 +2252,7 @@ mod runtime {
         }
     }
 
-    #[allow(
+    #[expect(
         clippy::too_many_arguments,
         reason = "processes single SessionUpdate into buffers and event slot"
     )]
@@ -2471,7 +2454,7 @@ mod runtime {
                                 spec.id
                             ))
                         })?;
-                    (resolved, tokens[1..].to_vec())
+                    (resolved, tokens.get(1..).unwrap_or_default().to_vec())
                 }
             } else {
                 let found = spec
@@ -2550,15 +2533,12 @@ mod runtime {
                     .iter()
                     .find_map(|cli| env.resolve_executable(cli));
                 let install = spec.install_hint.as_deref().unwrap_or(&spec.id);
-                let npx_part = fallback_npx
-                    .as_deref()
-                    .map(|npx| {
-                        format!(
-                            " or pass command_override to run `{npx}` \
-                             (NeedsAdapter)"
-                        )
-                    })
-                    .unwrap_or_default();
+                let npx_part = fallback_npx.as_deref().map_or_default(|npx| {
+                    format!(
+                        " or pass command_override to run `{npx}` \
+                         (NeedsAdapter)"
+                    )
+                });
                 if let Some(cli_path) = base_cli_path {
                     AiError::Process(format!(
                         "ACP adapter for `{}` is missing (base CLI found at \
@@ -2587,8 +2567,7 @@ mod runtime {
                     let hint = spec
                         .install_hint
                         .as_deref()
-                        .map(|h| format!("; install via `{h}`"))
-                        .unwrap_or_default();
+                        .map_or_default(|h| format!("; install via `{h}`"));
                     AiError::Process(format!(
                         "ACP agent `{}` executable not found (candidates: \
                          {:?}){hint}",
@@ -3066,7 +3045,10 @@ mod runtime {
                     if n == 0 {
                         break;
                     }
-                    let chunk = String::from_utf8_lossy(&tmp[..n]);
+                    let Some(bytes) = tmp.get(..n) else {
+                        break;
+                    };
+                    let chunk = String::from_utf8_lossy(bytes);
                     let mut guard = buf_clone
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner);
@@ -3243,48 +3225,13 @@ mod runtime {
     mod tests {
         use std::ffi::OsString;
         use std::fs;
-        use std::path::PathBuf;
-        use std::sync::Arc;
 
-        use agent_client_protocol::v1::schema::{
-            PermissionOption, PermissionOptionId, PermissionOptionKind,
-            RequestPermissionOutcome, RequestPermissionRequest,
-            SessionConfigOption, SessionConfigOptionCategory,
-            SessionConfigSelectOption, ToolCallId, ToolCallUpdate,
-            ToolCallUpdateFields, ToolKind,
-        };
         use tempfile::TempDir;
 
-        use super::{
-            AcpProfileRef, compute_config_fingerprint, convert_mcp_servers,
-            evaluate_permission, extract_models_from_config, resolve_launch,
-            validate_dispatch_capabilities,
-        };
+        use super::{AcpProfileRef, resolve_launch};
         use crate::error::AiError;
         use crate::process::{HostOs, ProcessEnv};
         use crate::registry::AiRegistry;
-        use crate::types::{
-            CapabilityPolicy, McpServerSpec, PermissionPolicy, SubagentSpec,
-            TaskDispatch, ToolDef, ToolExecutor,
-        };
-
-        struct NoopTool;
-
-        impl ToolExecutor for NoopTool {
-            fn execute<'a>(
-                &'a self,
-                _args: serde_json::Value,
-            ) -> std::pin::Pin<
-                Box<
-                    dyn std::future::Future<
-                            Output = Result<serde_json::Value, String>,
-                        > + Send
-                        + 'a,
-                >,
-            > {
-                Box::pin(async { Ok(serde_json::json!({})) })
-            }
-        }
 
         fn empty_env(dir: &TempDir) -> ProcessEnv {
             ProcessEnv {
@@ -3384,247 +3331,6 @@ mod runtime {
         }
 
         #[test]
-        fn permission_policy_evaluates_read_write_and_custom_predicates() {
-            let make_req = |title: &str, kind: ToolKind| {
-                let mut fields = ToolCallUpdateFields::new();
-                fields.title = Some(title.into());
-                fields.kind = Some(kind);
-                RequestPermissionRequest::new(
-                    "sess-1",
-                    ToolCallUpdate::new(ToolCallId::new("tc-1"), fields),
-                    vec![
-                        PermissionOption::new(
-                            PermissionOptionId::new("allow_once"),
-                            "Allow once",
-                            PermissionOptionKind::AllowOnce,
-                        ),
-                        PermissionOption::new(
-                            PermissionOptionId::new("reject_once"),
-                            "Reject once",
-                            PermissionOptionKind::RejectOnce,
-                        ),
-                    ],
-                )
-            };
-
-            let ro = make_req("read_file", ToolKind::Read);
-            let wr = make_req("write_file", ToolKind::Edit);
-
-            let pick_id = |out: RequestPermissionOutcome| match out {
-                RequestPermissionOutcome::Selected(s) => s.option_id.0,
-                _ => Arc::from("cancelled"),
-            };
-
-            assert_eq!(
-                &*pick_id(evaluate_permission(&PermissionPolicy::DenyAll, &ro)),
-                "reject_once"
-            );
-            assert_eq!(
-                &*pick_id(evaluate_permission(
-                    &PermissionPolicy::AllowReadOnly,
-                    &ro
-                )),
-                "allow_once"
-            );
-            assert_eq!(
-                &*pick_id(evaluate_permission(
-                    &PermissionPolicy::AllowReadOnly,
-                    &wr
-                )),
-                "reject_once"
-            );
-            assert_eq!(
-                &*pick_id(evaluate_permission(
-                    &PermissionPolicy::AllowAll,
-                    &wr
-                )),
-                "allow_once"
-            );
-
-            let custom = PermissionPolicy::Custom(Arc::new(|name, _| {
-                name == "write_file"
-            }));
-            assert_eq!(
-                &*pick_id(evaluate_permission(&custom, &ro)),
-                "reject_once"
-            );
-            assert_eq!(
-                &*pick_id(evaluate_permission(&custom, &wr)),
-                "allow_once"
-            );
-        }
-
-        #[test]
-        fn config_fingerprint_detects_cwd_and_mcp_changes() {
-            let base = compute_config_fingerprint(
-                "custom",
-                &PathBuf::from("/bin/agent"),
-                &["--acp".into()],
-                &PathBuf::from("/work/a"),
-                &[],
-            );
-            let same = compute_config_fingerprint(
-                "custom",
-                &PathBuf::from("/bin/agent"),
-                &["--acp".into()],
-                &PathBuf::from("/work/a"),
-                &[],
-            );
-            let diff_cwd = compute_config_fingerprint(
-                "custom",
-                &PathBuf::from("/bin/agent"),
-                &["--acp".into()],
-                &PathBuf::from("/work/b"),
-                &[],
-            );
-            let diff_mcp = compute_config_fingerprint(
-                "custom",
-                &PathBuf::from("/bin/agent"),
-                &["--acp".into()],
-                &PathBuf::from("/work/a"),
-                &[McpServerSpec::stdio("s1", "/bin/s1", Vec::<String>::new())],
-            );
-
-            assert_eq!(base, same);
-            assert_ne!(base, diff_cwd);
-            assert_ne!(base, diff_mcp);
-        }
-
-        #[test]
-        fn capability_checks_enforce_strict_vs_best_effort() {
-            let tool =
-                ToolDef::new("t", "d", serde_json::json!({"type": "object"}))
-                    .with_executor(Arc::new(NoopTool));
-            let strict_task = TaskDispatch::new("strict", "sys")
-                .with_in_process_tool(tool.clone())
-                .with_subagent(SubagentSpec::new("sub", "d", "i"))
-                .with_capability_policy(CapabilityPolicy::Strict);
-            let mut strict_warnings = Vec::new();
-            assert!(matches!(
-                validate_dispatch_capabilities(
-                    &strict_task,
-                    &mut strict_warnings
-                ),
-                Err(AiError::UnsupportedCapability(_))
-            ));
-
-            let best_task = TaskDispatch::new("best", "sys")
-                .with_in_process_tool(tool)
-                .with_subagent(SubagentSpec::new("sub", "d", "i"))
-                .with_capability_policy(CapabilityPolicy::BestEffort);
-            let mut best_warnings = Vec::new();
-            validate_dispatch_capabilities(&best_task, &mut best_warnings)
-                .unwrap();
-            assert_eq!(best_warnings.len(), 2);
-
-            let http_mcp = vec![McpServerSpec::http(
-                "remote",
-                "https://mcp.example.com/mcp",
-            )];
-            let mut http_warnings = Vec::new();
-            let converted = convert_mcp_servers(
-                &http_mcp,
-                false,
-                CapabilityPolicy::BestEffort,
-                &mut http_warnings,
-            )
-            .unwrap();
-            assert_eq!(converted.servers.len(), 0);
-            assert_eq!(converted.skipped_http, vec!["remote".to_owned()]);
-            assert_eq!(http_warnings.len(), 1);
-            assert!(matches!(
-                convert_mcp_servers(
-                    &http_mcp,
-                    false,
-                    CapabilityPolicy::Strict,
-                    &mut http_warnings,
-                ),
-                Err(AiError::UnsupportedCapability(_))
-            ));
-        }
-
-        #[test]
-        fn in_flight_guard_tracks_concurrent_counts_across_out_of_order_drops()
-        {
-            use std::sync::atomic::{AtomicUsize, Ordering};
-            use std::sync::{Mutex as StdMutex, PoisonError};
-            use std::time::Instant;
-
-            use super::InFlightGuard;
-
-            let t0 = Instant::now();
-            let counter = Arc::new(AtomicUsize::new(0));
-            let last_activity = Arc::new(StdMutex::new(t0));
-
-            let g1 = InFlightGuard::acquire(&counter, &last_activity);
-            let g2 = InFlightGuard::acquire(&counter, &last_activity);
-            assert_eq!(counter.load(Ordering::Acquire), 2);
-
-            drop(g1);
-            assert_eq!(counter.load(Ordering::Acquire), 1);
-
-            drop(g2);
-            assert_eq!(counter.load(Ordering::Acquire), 0);
-            let t_after =
-                *last_activity.lock().unwrap_or_else(PoisonError::into_inner);
-            assert!(t_after >= t0);
-        }
-
-        #[test]
-        fn extract_models_reads_model_category_select_options() {
-            let opt = SessionConfigOption::select(
-                "model",
-                "Model",
-                "claude-sonnet",
-                vec![
-                    SessionConfigSelectOption::new(
-                        "claude-sonnet",
-                        "Claude Sonnet",
-                    ),
-                    SessionConfigSelectOption::new(
-                        "claude-opus",
-                        "Claude Opus",
-                    ),
-                ],
-            )
-            .category(SessionConfigOptionCategory::Model);
-
-            let models = extract_models_from_config(&[opt], "claude");
-            assert_eq!(models.len(), 2);
-            assert_eq!(models[0].id, "claude-sonnet");
-            assert_eq!(models[1].label, "Claude Opus");
-            assert_eq!(models[0].provider.as_deref(), Some("claude"));
-        }
-
-        #[test]
-        fn builtin_agy_spec_uses_acp_subcommand_with_flag_fallback() {
-            let dir = TempDir::new().unwrap();
-            let agy_bin = dir.path().join("agy");
-            fs::write(&agy_bin, "#!/bin/sh\n").unwrap();
-
-            let registry = AiRegistry::with_builtins().build();
-            let env = empty_env(&dir);
-            let resolved = resolve_launch(
-                &registry,
-                AcpProfileRef {
-                    spec_id: "agy",
-                    command_override: None,
-                    args_override: None,
-                    model: None,
-                    session_mode_override: None,
-                    permission_policy_override: None,
-                },
-                &env,
-            )
-            .unwrap();
-            assert_eq!(resolved.primary_args, vec!["acp"]);
-            assert_eq!(
-                resolved.fallback_args.as_deref(),
-                Some(&["--acp".to_owned()][..])
-            );
-        }
-
-        #[test]
         fn resolve_launch_splits_multi_token_command_override_and_preserves_paths_with_spaces()
          {
             let dir = TempDir::new().unwrap();
@@ -3703,8 +3409,4 @@ mod runtime {
 }
 
 #[cfg(feature = "acp")]
-#[allow(
-    unused_imports,
-    reason = "consumed by AiDock and AdkRuntime in Stage 2 (B5/B6)"
-)]
 pub(crate) use runtime::AcpRuntime;

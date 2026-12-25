@@ -59,7 +59,7 @@ impl BlockingAiDock {
     }
 
     /// Synchronously probes all registered CLI tools on the local machine.
-    #[allow(
+    #[expect(
         clippy::needless_pass_by_value,
         reason = "matches AiDock::detect_cli_tools by-value signature"
     )]
@@ -71,7 +71,7 @@ impl BlockingAiDock {
     }
 
     /// Synchronously probes all registered ACP agents on the local machine.
-    #[allow(
+    #[expect(
         clippy::needless_pass_by_value,
         reason = "matches AiDock::detect_acp_agents by-value signature"
     )]

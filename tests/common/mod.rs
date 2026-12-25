@@ -7,8 +7,7 @@ use std::path::{Path, PathBuf};
 ///
 /// On Unix this creates `<dir>/<base_name>` with `0o755` permissions.
 /// On Windows this creates `<dir>/<base_name>.cmd`.
-#[allow(dead_code, reason = "shared across multiple integration test binaries")]
-pub fn write_mock_executable(
+pub(crate) fn write_mock_executable(
     dir: &Path,
     base_name: &str,
     unix_body: &str,
@@ -37,26 +36,4 @@ pub fn write_mock_executable(
             .expect("write windows mock cmd");
         path
     }
-}
-
-/// Writes a cross-platform mock executable that prints `version_line` on
-/// `--version` (or `-V` / `version`) and exits 0.
-#[allow(dead_code, reason = "shared across multiple integration test binaries")]
-pub fn write_version_stub(
-    dir: &Path,
-    base_name: &str,
-    version_line: &str,
-) -> PathBuf {
-    let unix_body = format!("printf '%s\\n' '{version_line}'");
-    let windows_body = format!("echo {version_line}");
-    write_mock_executable(dir, base_name, &unix_body, &windows_body)
-}
-
-/// Writes a cross-platform mock executable that sleeps long enough to test
-/// timeouts and `CancelToken` interruption.
-#[allow(dead_code, reason = "shared across multiple integration test binaries")]
-pub fn write_sleeping_stub(dir: &Path, base_name: &str) -> PathBuf {
-    let unix_body = "sleep 5\nprintf '%s\\n' 'late'";
-    let windows_body = "ping -n 6 127.0.0.1 >nul\r\necho late";
-    write_mock_executable(dir, base_name, unix_body, windows_body)
 }

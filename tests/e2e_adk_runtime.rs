@@ -292,6 +292,7 @@ async fn endpoint_security_normalization_discovery_and_benchmark() {
                     "object": "list",
                     "data": [
                         { "id": "gpt-5.2" },
+                        { "id": "gpt-5.2" },
                         { "id": "gpt-4o-mini" }
                     ]
                 }),
@@ -346,6 +347,7 @@ async fn endpoint_security_normalization_discovery_and_benchmark() {
         .await
         .expect("discover_models");
     let ids: Vec<&str> = disc.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids.len(), 2);
     assert!(ids.contains(&"gpt-5.2"));
     assert!(ids.contains(&"gpt-4o-mini"));
 
@@ -631,8 +633,10 @@ impl ApiProbeHooks for MockProbeHooks {
 async fn custom_cloud_gateway_hooks_401_refresh_and_sse_comments() {
     let saw_hooked_body = Arc::new(AtomicBool::new(false));
     let saw_session_header = Arc::new(AtomicBool::new(false));
+    let fresh_attempts = Arc::new(AtomicUsize::new(0));
     let body_flag = Arc::clone(&saw_hooked_body);
     let hdr_flag = Arc::clone(&saw_session_header);
+    let fresh_counter = Arc::clone(&fresh_attempts);
 
     let base = spawn_mock_server(move |req| {
         if req.method == "POST" && req.path.ends_with("/chat/completions") {
@@ -641,6 +645,12 @@ async fn custom_cloud_gateway_hooks_401_refresh_and_sse_comments() {
                 return HttpResp::json(
                     401,
                     &serde_json::json!({"error": "expired jwt"}),
+                );
+            }
+            if fresh_counter.fetch_add(1, Ordering::AcqRel) == 0 {
+                return HttpResp::json(
+                    503,
+                    &serde_json::json!({"error": "transient unavailable"}),
                 );
             }
             if req.headers.contains_key("x-app-session") {
@@ -727,6 +737,7 @@ async fn custom_cloud_gateway_hooks_401_refresh_and_sse_comments() {
     assert_eq!(res.text, "cloud ok");
     assert_eq!(res.reasoning.as_deref(), Some("cloud thought"));
     assert_eq!(state.refresh_count.load(Ordering::Relaxed), 1);
+    assert_eq!(fresh_attempts.load(Ordering::Acquire), 2);
     assert!(saw_session_header.load(Ordering::Acquire));
     assert!(saw_hooked_body.load(Ordering::Acquire));
     assert!(state.after_run_called.load(Ordering::Acquire));
@@ -1815,4 +1826,84 @@ async fn adk_usage_accumulation_max_output_tokens_and_ollama_fallback() {
         .await
         .unwrap_err();
     assert!(matches!(timeout_err, AiError::Timeout(_)));
+}
+
+#[tokio::test]
+async fn anthropic_and_gemini_reject_unsupported_hooks_without_factory() {
+    struct NoopAuth;
+
+    #[async_trait::async_trait]
+    impl ApiAuth for NoopAuth {
+        async fn apply_auth(
+            &self,
+            _headers: &mut HeaderMap,
+            _ctx: &AuthContext<'_>,
+        ) -> Result<(), AiError> {
+            Ok(())
+        }
+    }
+
+    struct NoopHook;
+
+    #[async_trait::async_trait]
+    impl ApiRequestHook for NoopHook {}
+
+    let dock = AiDock::new(
+        AiRegistry::with_builtins()
+            .register_api_preset(
+                ApiPreset::new("ant-auth", "Ant Auth", ApiProtocol::Anthropic)
+                    .with_base_url("https://ant.example.com")
+                    .with_auth(Arc::new(NoopAuth)),
+            )
+            .register_api_preset(
+                ApiPreset::new("gem-hook", "Gem Hook", ApiProtocol::Gemini)
+                    .with_base_url("https://gem.example.com")
+                    .with_request_hook(Arc::new(NoopHook)),
+            )
+            .build(),
+    )
+    .expect("AiDock::new");
+
+    let task = || {
+        TaskDispatch::new("hook-check", "sys").with_input(TaskInput::text("hi"))
+    };
+
+    let ant_profile = ProviderProfile::AdkApi {
+        preset_id: "ant-auth".into(),
+        protocol_override: None,
+        base_url_override: None,
+        api_key: Some("k".into()),
+        model: Some("claude-sonnet-4-6".into()),
+        extra_headers: vec![],
+    };
+    assert!(matches!(
+        dock.dispatch(&ant_profile, task()).await,
+        Err(AiError::UnsupportedCapability(_))
+    ));
+
+    let gem_hook_profile = ProviderProfile::AdkApi {
+        preset_id: "gem-hook".into(),
+        protocol_override: None,
+        base_url_override: None,
+        api_key: Some("k".into()),
+        model: Some("gemini-2.5-pro".into()),
+        extra_headers: vec![],
+    };
+    assert!(matches!(
+        dock.dispatch(&gem_hook_profile, task()).await,
+        Err(AiError::UnsupportedCapability(_))
+    ));
+
+    let gem_hdr_profile = ProviderProfile::AdkApi {
+        preset_id: "gemini".into(),
+        protocol_override: None,
+        base_url_override: None,
+        api_key: Some("k".into()),
+        model: Some("gemini-2.5-pro".into()),
+        extra_headers: vec![("X-Custom".into(), "1".into())],
+    };
+    assert!(matches!(
+        dock.dispatch(&gem_hdr_profile, task()).await,
+        Err(AiError::UnsupportedCapability(_))
+    ));
 }

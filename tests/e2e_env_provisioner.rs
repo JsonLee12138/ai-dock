@@ -123,6 +123,14 @@ async fn standard_json_targets_preserve_user_entries_and_reconcile_updates() {
     assert_eq!(r2.modified_paths.len(), 0);
     assert_eq!(r2.removed_paths.len(), 0);
 
+    // External deletion of a managed skill file marks status Outdated.
+    fs::remove_file(installed_skill.join("SKILL.md"))
+        .expect("remove managed SKILL.md");
+    assert_eq!(
+        dock.check_provision(&target, &bundle_v1).await.unwrap(),
+        ProvisionStatus::Outdated
+    );
+
     // Update bundle: remove `my-app-remote` and replace skill with inline skill.
     let bundle_v2 = ProvisionBundle::new("my-app")
         .with_mcp_server(McpServerSpec::stdio(
@@ -189,23 +197,35 @@ async fn standard_json_targets_preserve_user_entries_and_reconcile_updates() {
             .is_none()
     );
 
-    // Verify other JSON targets (`gemini`, `codebuddy`/`workbuddy`, `trae`, `kimi`).
+    // Verify other JSON/TOML targets (`gemini`, `codebuddy`, `workbuddy`, `trae`, `kimi`).
     for (target, expected_file) in [
         (
             ProvisionTarget::cli("gemini").with_home_override(home.path()),
             home.path().join(".gemini").join("settings.json"),
         ),
         (
+            ProvisionTarget::cli("codebuddy").with_home_override(home.path()),
+            home.path().join(".codebuddy").join(".mcp.json"),
+        ),
+        (
             ProvisionTarget::acp("workbuddy").with_home_override(home.path()),
-            home.path().join(".codebuddy").join("settings.json"),
+            home.path().join(".workbuddy").join("mcp.json"),
         ),
         (
             ProvisionTarget::cli("trae").with_home_override(home.path()),
-            home.path().join(".trae").join("settings.json"),
+            home.path().join(".trae").join("traecli.toml"),
         ),
         (
             ProvisionTarget::cli("kimi").with_home_override(home.path()),
-            home.path().join(".kimi").join("mcp.json"),
+            home.path().join(".kimi-code").join("mcp.json"),
+        ),
+        (
+            ProvisionTarget::cli("qodercli").with_home_override(home.path()),
+            home.path().join(".qoder").join("settings.json"),
+        ),
+        (
+            ProvisionTarget::cli("kiro").with_home_override(home.path()),
+            home.path().join(".kiro").join("settings").join("mcp.json"),
         ),
     ] {
         dock.provision(&target, &bundle_v2).await.unwrap();
@@ -298,10 +318,11 @@ async fn opencode_shared_agents_and_project_agents_lifecycle() {
         &opencode_cfg,
         serde_json::to_string_pretty(&serde_json::json!({
             "mcp": {
-                "user-oc": {
-                    "type": "local",
-                    "command": ["user-oc-bin"],
-                    "enabled": true
+                "servers": {
+                    "user-oc": {
+                        "type": "local",
+                        "command": ["user-oc-bin"]
+                    }
                 }
             }
         }))
@@ -324,16 +345,23 @@ async fn opencode_shared_agents_and_project_agents_lifecycle() {
     let oc_json: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&opencode_cfg).unwrap())
             .unwrap();
-    assert!(oc_json["mcp"]["user-oc"].is_object());
-    assert_eq!(oc_json["mcp"]["my-app__oc-tools"]["type"], "local");
-    assert_eq!(oc_json["mcp"]["my-app__oc-tools"]["enabled"], true);
+    assert!(oc_json["mcp"]["servers"]["user-oc"].is_object());
+    assert_eq!(
+        oc_json["mcp"]["servers"]["my-app__oc-tools"]["type"],
+        "local"
+    );
+    assert!(
+        oc_json["mcp"]["servers"]["my-app__oc-tools"]
+            .get("enabled")
+            .is_none()
+    );
 
     dock.unprovision(&oc_target, "my-app").await.unwrap();
     let oc_after: serde_json::Value =
         serde_json::from_str(&fs::read_to_string(&opencode_cfg).unwrap())
             .unwrap();
-    assert!(oc_after["mcp"]["user-oc"].is_object());
-    assert!(oc_after["mcp"].get("my-app__oc-tools").is_none());
+    assert!(oc_after["mcp"]["servers"]["user-oc"].is_object());
+    assert!(oc_after["mcp"]["servers"].get("my-app__oc-tools").is_none());
 
     // shared_agents: writes skills and emits warning when mcp_servers non-empty.
     let shared_target =
@@ -375,12 +403,25 @@ async fn rejects_invalid_identifiers_and_unknown_specs() {
 
     let target = ProvisionTarget::cli("claude").with_home_override(home.path());
 
-    for bad_ns in ["", "../escape", "bad/ns", "bad\\ns"] {
+    for bad_ns in [
+        "",
+        "   ",
+        " lead",
+        "../escape",
+        "bad/ns",
+        "bad\\ns",
+        "bad\0ns",
+    ] {
         let bundle = ProvisionBundle::new(bad_ns);
         let err = dock.provision(&target, &bundle).await.unwrap_err();
         assert!(
             matches!(err, AiError::InvalidConfig(_)),
             "expected InvalidConfig for {bad_ns:?}, got {err:?}"
+        );
+        let unprov_err = dock.unprovision(&target, bad_ns).await.unwrap_err();
+        assert!(
+            matches!(unprov_err, AiError::InvalidConfig(_)),
+            "expected InvalidConfig on unprovision for {bad_ns:?}, got {unprov_err:?}"
         );
     }
 
@@ -392,11 +433,30 @@ async fn rejects_invalid_identifiers_and_unknown_specs() {
         .unwrap_err();
     assert!(matches!(err, AiError::InvalidConfig(_)));
 
+    let bad_skill_dir = TempDir::new().expect("bad skill dir");
+    fs::write(
+        bad_skill_dir.path().join("SKILL.md"),
+        "---\nname: ../escape\ndescription: Bad\n---\nBody\n",
+    )
+    .expect("write bad SKILL.md");
+    assert!(matches!(
+        SkillSpec::from_dir(bad_skill_dir.path()),
+        Err(AiError::InvalidConfig(_))
+    ));
+
     let bad_mcp_bundle = ProvisionBundle::new("good-app").with_mcp_server(
         McpServerSpec::stdio("bad/server", "cmd", Vec::<String>::new()),
     );
     let err = dock.provision(&target, &bad_mcp_bundle).await.unwrap_err();
     assert!(matches!(err, AiError::InvalidConfig(_)));
+
+    let bad_dots_mcp = ProvisionBundle::new("good-app").with_mcp_server(
+        McpServerSpec::stdio("bad..name", "cmd", Vec::<String>::new()),
+    );
+    assert!(matches!(
+        dock.check_provision(&target, &bad_dots_mcp).await,
+        Err(AiError::InvalidConfig(_))
+    ));
 
     let unknown_target = ProvisionTarget::cli("definitely-unknown-cli")
         .with_home_override(home.path());
@@ -510,6 +570,19 @@ async fn shrink_to_empty_corrupt_configs_and_prefix_namespace_isolation() {
             dock.check_provision(&iso_target, &b_sub).await.unwrap(),
             ProvisionStatus::Ready,
             "unprovisioning `app` must not delete sibling `app__sub` entries"
+        );
+
+        // Fallback mode (when `app`'s manifest is missing) must also preserve `app__sub`.
+        dock.provision(&iso_target, &b_app).await.unwrap();
+        let app_manifest = iso_home
+            .path()
+            .join(".ai-dock/manifests/cli-claude-app.json");
+        fs::remove_file(&app_manifest).expect("remove app manifest");
+        dock.unprovision(&iso_target, "app").await.unwrap();
+        assert_eq!(
+            dock.check_provision(&iso_target, &b_sub).await.unwrap(),
+            ProvisionStatus::Ready,
+            "fallback unprovision of `app` must not delete sibling `app__sub`"
         );
     }
 }

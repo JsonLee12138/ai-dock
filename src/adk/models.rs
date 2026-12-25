@@ -29,7 +29,7 @@ const MODEL_PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 const PROBE_MAX_TOKENS: u32 = 64;
 const MAX_PROBE_STREAM_BYTES: usize = 256 * 1024;
 
-pub async fn test_connection(
+pub(super) async fn test_connection(
     http: &reqwest::Client,
     registry: &AiRegistry,
     profile: &ProviderProfile,
@@ -94,7 +94,7 @@ pub async fn test_connection(
     }
 }
 
-pub async fn discover_models(
+pub(super) async fn discover_models(
     http: &reqwest::Client,
     registry: &AiRegistry,
     profile: &ProviderProfile,
@@ -130,7 +130,7 @@ pub async fn discover_models(
     Ok(ModelDiscoveryResult { models, note: None })
 }
 
-pub async fn probe_model(
+pub(super) async fn probe_model(
     http: &reqwest::Client,
     registry: &AiRegistry,
     profile: &ProviderProfile,
@@ -941,33 +941,8 @@ async fn probe_model_http(
 mod tests {
     use serde_json::json;
 
-    use super::{ProbeSignal, inspect_probe_chunk, parse_models_payload};
+    use super::{ProbeSignal, inspect_probe_chunk};
     use crate::api_preset::ApiProtocol;
-
-    #[test]
-    fn parse_models_payload_handles_openai_anthropic_and_gemini() {
-        let oai = parse_models_payload(
-            ApiProtocol::OpenAi,
-            &json!({ "data": [{ "id": "gpt-5.2" }, { "id": "gpt-5.2" }] }),
-        );
-        assert_eq!(oai.len(), 1);
-        assert_eq!(oai[0].id, "gpt-5.2");
-        assert_eq!(oai[0].provider.as_deref(), Some("openai"));
-
-        let gem = parse_models_payload(
-            ApiProtocol::Gemini,
-            &json!({
-                "models": [{
-                    "name": "models/gemini-2.5-pro",
-                    "displayName": "Gemini 2.5 Pro"
-                }]
-            }),
-        );
-        assert_eq!(gem.len(), 1);
-        assert_eq!(gem[0].id, "gemini-2.5-pro");
-        assert_eq!(gem[0].label, "Gemini 2.5 Pro");
-        assert_eq!(gem[0].provider.as_deref(), Some("gemini"));
-    }
 
     #[test]
     fn inspect_probe_chunk_detects_first_token_for_all_protocols() {

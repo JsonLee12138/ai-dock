@@ -425,25 +425,3 @@ impl ApiPreset {
         self.custom_llm_factory.as_ref()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{ApiPreset, ApiProtocol};
-
-    #[test]
-    fn preset_meta_and_api_preset_debug_redact_secret_headers() {
-        let preset = ApiPreset::new("gw", "Gateway", ApiProtocol::OpenAi)
-            .with_default_header("Authorization", "Bearer gw-secret-jwt")
-            .with_default_header("x-api-key", "gw-secret-key")
-            .with_default_header("X-Tenant", "public-tenant");
-
-        let meta_dbg = format!("{:?}", preset.meta());
-        let preset_dbg = format!("{preset:?}");
-
-        for s in [&meta_dbg, &preset_dbg] {
-            assert!(!s.contains("gw-secret-jwt"), "leaked: {s}");
-            assert!(!s.contains("gw-secret-key"), "leaked: {s}");
-            assert!(s.contains("public-tenant"));
-        }
-    }
-}

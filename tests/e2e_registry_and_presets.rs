@@ -101,7 +101,7 @@ fn builtins_and_common_presets_cover_all_documented_specs() {
     let ollama = registry.api_preset("ollama").unwrap();
     assert!(!ollama.meta().requires_api_key);
 
-    // Built-in domestic (6) + overseas (14) + custom (1) + registered custom
+    // Built-in domestic (6) + overseas (16) + custom (1) + registered custom
     let cli_ids = [
         ("kimi", true),
         ("qwen", true),
@@ -117,12 +117,14 @@ fn builtins_and_common_presets_cover_all_documented_specs() {
         ("pi", false),
         ("copilot", false),
         ("cursor", false),
+        ("cline", false),
         ("kiro", false),
         ("goose", false),
         ("amp", false),
         ("droid", false),
         ("auggie", false),
         ("aider", false),
+        ("vibe", false),
         ("custom", false),
     ];
     for (id, domestic) in cli_ids {
@@ -132,7 +134,7 @@ fn builtins_and_common_presets_cover_all_documented_specs() {
         assert_eq!(spec.id, id);
         assert_eq!(spec.is_domestic, domestic, "CLI domestic flag for {id}");
     }
-    assert!(registry.cli_specs().len() >= 22);
+    assert!(registry.cli_specs().len() >= 24);
 
     // CLI alias resolution
     assert_eq!(registry.cli_spec("workbuddy").unwrap().id, "codebuddy");
@@ -140,9 +142,9 @@ fn builtins_and_common_presets_cover_all_documented_specs() {
     assert_eq!(registry.cli_spec("traecli").unwrap().id, "trae");
     assert_eq!(registry.cli_spec("mcc").unwrap().id, "my-custom-cli");
 
-    // Built-in domestic (6) + overseas (13) + custom (1) + registered custom
+    // Built-in domestic (6) + overseas (15) + custom (1) + registered custom
     let acp_ids = [
-        ("workbuddy", true),
+        ("codebuddy", true),
         ("trae", true),
         ("kimi", true),
         ("qwen", true),
@@ -161,6 +163,8 @@ fn builtins_and_common_presets_cover_all_documented_specs() {
         ("auggie", false),
         ("pi", false),
         ("vibe", false),
+        ("droid", false),
+        ("amp", false),
         ("custom", false),
     ];
     for (id, domestic) in acp_ids {
@@ -170,10 +174,10 @@ fn builtins_and_common_presets_cover_all_documented_specs() {
         assert_eq!(spec.id, id);
         assert_eq!(spec.is_domestic, domestic, "ACP domestic flag for {id}");
     }
-    assert!(registry.acp_specs().len() >= 21);
+    assert!(registry.acp_specs().len() >= 23);
 
     // ACP alias resolution & adapter classifications
-    assert_eq!(registry.acp_spec("codebuddy").unwrap().id, "workbuddy");
+    assert_eq!(registry.acp_spec("workbuddy").unwrap().id, "codebuddy");
     assert_eq!(registry.acp_spec("traecli").unwrap().id, "trae");
     assert_eq!(registry.acp_spec("qodercli").unwrap().id, "qoder");
     assert_eq!(registry.acp_spec("mca").unwrap().id, "my-custom-acp");

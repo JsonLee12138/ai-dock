@@ -48,23 +48,15 @@ static TEMP_MCP_COUNTER: AtomicU64 = AtomicU64::new(1);
 /// [`SystemCommandRunner`].
 #[cfg(feature = "cli")]
 #[derive(Clone, Debug, Default)]
-#[allow(
-    dead_code,
-    reason = "wired into AiDock and AdkRuntime in Stage 2 (B5/B6)"
-)]
 pub(crate) struct CliRuntime;
 
 #[cfg(feature = "cli")]
-#[allow(
-    dead_code,
-    reason = "wired into AiDock and AdkRuntime in Stage 2 (B5/B6)"
-)]
 impl CliRuntime {
     pub(crate) const fn new() -> Self {
         Self
     }
 
-    #[allow(
+    #[expect(
         clippy::unused_self,
         reason = "uniform runtime method signature across Cli/Acp/Adk"
     )]
@@ -84,7 +76,7 @@ impl CliRuntime {
         )
     }
 
-    #[allow(
+    #[expect(
         clippy::unused_self,
         reason = "uniform runtime method signature across Cli/Acp/Adk"
     )]
@@ -106,7 +98,7 @@ impl CliRuntime {
         )
     }
 
-    #[allow(
+    #[expect(
         clippy::unused_self,
         reason = "uniform runtime method signature across Cli/Acp/Adk"
     )]
@@ -128,7 +120,7 @@ impl CliRuntime {
         )
     }
 
-    #[allow(
+    #[expect(
         clippy::unused_self,
         reason = "uniform runtime method signature across Cli/Acp/Adk"
     )]
@@ -319,9 +311,8 @@ fn discover_models_with(
 
     match &spec.model_list {
         CliModelListKind::CodexModelsCache => {
-            let models = codex_dir
-                .map(parsers::discover_codex_models_in_dir)
-                .unwrap_or_default();
+            let models =
+                codex_dir.map_or_default(parsers::discover_codex_models_in_dir);
             let note = if models.is_empty() {
                 Some(
                     "No models found in ~/.codex/config.toml or \
@@ -433,7 +424,6 @@ fn discover_models_with(
 }
 
 #[cfg(feature = "cli")]
-#[allow(dead_code, reason = "exercised via CliRuntime::probe_model")]
 fn probe_model_with(
     registry: &AiRegistry,
     profile: &ProviderProfile,
@@ -802,8 +792,7 @@ fn resolve_cli_program(
     let hint = spec
         .install_hint
         .as_deref()
-        .map(|h| format!(" (install hint: {h})"))
-        .unwrap_or_default();
+        .map_or_default(|h| format!(" (install hint: {h})"));
     Err(AiError::Process(format!(
         "CLI `{}` executable not found (tried: {}){hint}",
         spec.id,
@@ -1027,6 +1016,9 @@ fn build_cli_args(
     {
         args.push(flag.clone());
         args.push(mcp_path.to_string_lossy().into_owned());
+        if spec.id == "claude" && task.isolation == IsolationPolicy::Isolated {
+            args.push("--strict-mcp-config".into());
+        }
     }
 
     if !extra_args_consumed {
@@ -1089,460 +1081,5 @@ fn process_exit_error(program: &Path, out: &CommandOutput) -> AiError {
             program.display(),
             out.status_code
         ))
-    }
-}
-
-#[cfg(all(test, feature = "cli"))]
-mod tests {
-    use std::ffi::OsString;
-    use std::fs;
-    use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
-
-    use tempfile::TempDir;
-
-    use super::{CliRuntime, discover_models_with, dispatch_with};
-    use crate::cancel::CancelToken;
-    use crate::error::AiError;
-    use crate::process::{
-        CommandOutput, CommandRequest, CommandRunner, HostOs, ProcessEnv,
-    };
-    use crate::registry::{
-        AiRegistry, CliOutputFormat, CliPromptMode, CliSpec,
-    };
-    use crate::types::{
-        AiEvent, AiStage, CapabilityPolicy, InProcessTool, IsolationPolicy,
-        McpServerSpec, PermissionPolicy, ProbeOptions, ProviderProfile,
-        SkillInjectionMode, SkillSpec, SubagentSpec, TaskDispatch, TaskInput,
-        ToolDef, ToolExecutor,
-    };
-
-    struct DummyTool;
-
-    impl ToolExecutor for DummyTool {
-        fn execute<'a>(
-            &'a self,
-            _args: serde_json::Value,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<
-                        Output = Result<serde_json::Value, String>,
-                    > + Send
-                    + 'a,
-            >,
-        > {
-            Box::pin(async { Ok(serde_json::json!({"ok": true})) })
-        }
-    }
-
-    fn dummy_tool() -> InProcessTool {
-        ToolDef::new("fast", "Fast", serde_json::json!({"type": "object"}))
-            .with_executor(Arc::new(DummyTool))
-    }
-
-    struct RecordingRunner {
-        seen: Mutex<Vec<CommandRequest>>,
-        output: CommandOutput,
-    }
-
-    impl RecordingRunner {
-        fn ok(stdout: &str) -> Self {
-            Self {
-                seen: Mutex::new(Vec::new()),
-                output: CommandOutput {
-                    status_code: 0,
-                    stdout: stdout.to_owned(),
-                    stderr: String::new(),
-                },
-            }
-        }
-    }
-
-    impl CommandRunner for RecordingRunner {
-        fn run(&self, req: CommandRequest) -> Result<CommandOutput, AiError> {
-            if let Some(mcp_arg) = req
-                .args
-                .windows(2)
-                .find(|w| w[0] == "--mcp-config")
-                .map(|w| w[1].clone())
-            {
-                assert!(
-                    PathBuf::from(&mcp_arg).is_file(),
-                    "ephemeral MCP config should exist during subprocess run"
-                );
-            }
-            self.seen.lock().unwrap().push(req);
-            Ok(self.output.clone())
-        }
-    }
-
-    fn write_test_script(dir: &TempDir, name: &str) -> PathBuf {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt as _;
-            let p = dir.path().join(name);
-            let script = "#!/bin/sh\n\
-                if [ \"$1\" = \"--version\" ]; then\n\
-                  printf 'mock-cli 2.1.0\\n'\n\
-                  exit 0\n\
-                fi\n\
-                if [ \"$1\" = \"models\" ] || [ \"$1\" = \"--list-models\" ]; then\n\
-                  printf 'model-alpha\\nmodel-beta\\n'\n\
-                  exit 0\n\
-                fi\n\
-                if [ \"$AI_DOCK_SLEEP\" = \"1\" ]; then\n\
-                  sleep 5\n\
-                  exit 0\n\
-                fi\n\
-                printf '{\"result\":\"ok\"}\\n'\n";
-            fs::write(&p, script).unwrap();
-            let mut perms = fs::metadata(&p).unwrap().permissions();
-            perms.set_mode(0o755);
-            fs::set_permissions(&p, perms).unwrap();
-            p
-        }
-        #[cfg(windows)]
-        {
-            let p = dir.path().join(format!("{name}.cmd"));
-            let script = "@echo off\r\n\
-                if \"%~1\"==\"--version\" (\r\n\
-                  echo mock-cli 2.1.0\r\n\
-                  exit /b 0\r\n\
-                )\r\n\
-                if \"%~1\"==\"models\" (\r\n\
-                  echo model-alpha\r\n\
-                  echo model-beta\r\n\
-                  exit /b 0\r\n\
-                )\r\n\
-                if \"%~1\"==\"--list-models\" (\r\n\
-                  echo model-alpha\r\n\
-                  echo model-beta\r\n\
-                  exit /b 0\r\n\
-                )\r\n\
-                if \"%AI_DOCK_SLEEP%\"==\"1\" (\r\n\
-                  ping -n 6 127.0.0.1 >nul\r\n\
-                  exit /b 0\r\n\
-                )\r\n\
-                echo {\"result\":\"ok\"}\r\n";
-            fs::write(&p, script).unwrap();
-            p
-        }
-    }
-
-    fn test_env(bin_dir: &TempDir) -> ProcessEnv {
-        ProcessEnv {
-            os: HostOs::current(),
-            home: Some(bin_dir.path().to_path_buf()),
-            path: OsString::from(bin_dir.path()),
-            local_app_data: None,
-            app_data: None,
-            extra_dirs: vec![bin_dir.path().to_path_buf()],
-            use_login_shell_fallback: false,
-        }
-    }
-
-    #[test]
-    fn cli_dispatch_builds_flags_cwd_events_and_cleans_temp_mcp() {
-        let bin_dir = TempDir::new().unwrap();
-        let profile_cwd = TempDir::new().unwrap();
-        let task_cwd = TempDir::new().unwrap();
-        let fake_claude = write_test_script(&bin_dir, "claude");
-
-        let registry = AiRegistry::with_builtins().build();
-        let runner = RecordingRunner::ok(r#"{"result":"json field answer"}"#);
-        let env = test_env(&bin_dir);
-
-        let profile = ProviderProfile::Cli {
-            spec_id: "claude".into(),
-            command_override: Some(fake_claude.to_string_lossy().into_owned()),
-            args_override: None,
-            model: Some("claude-sonnet-4-6".into()),
-            working_dir: Some(profile_cwd.path().to_path_buf()),
-            extra_args: vec!["--extra-flag".into()],
-            env: vec![],
-        };
-
-        let events = Arc::new(Mutex::new(Vec::<AiEvent>::new()));
-        let sink = Arc::clone(&events);
-
-        let task = TaskDispatch::new("audit", "Read-only rules.")
-            .with_input(TaskInput::text("Audit tree"))
-            .with_isolation(IsolationPolicy::Isolated)
-            .with_permissions(PermissionPolicy::DenyAll)
-            .with_working_dir(task_cwd.path())
-            .with_mcp_server(McpServerSpec::stdio(
-                "demo-ro",
-                "/usr/bin/demo-mcp",
-                ["--ro"],
-            ))
-            .with_skill(SkillSpec::inline("safe", "Safety", "Never write."))
-            .with_skill_mode(SkillInjectionMode::Inline)
-            .with_on_event(move |ev| sink.lock().unwrap().push(ev));
-
-        let res =
-            dispatch_with(&registry, &profile, &task, &runner, &env).unwrap();
-        assert_eq!(res.text, "json field answer");
-        assert_eq!(res.model, "claude-sonnet-4-6");
-
-        let seen = runner.seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 1);
-        let req = &seen[0];
-        assert_eq!(req.cwd.as_deref(), Some(task_cwd.path()));
-        assert!(req.args.contains(&"--no-session-persistence".into()));
-        assert!(req.args.contains(&"--permission-mode".into()));
-        assert!(req.args.contains(&"plan".into()));
-        assert!(req.args.contains(&"--model".into()));
-        assert!(req.args.contains(&"claude-sonnet-4-6".into()));
-        assert!(req.args.contains(&"--extra-flag".into()));
-
-        let mcp_path = req
-            .args
-            .windows(2)
-            .find(|w| w[0] == "--mcp-config")
-            .map(|w| PathBuf::from(&w[1]))
-            .expect("mcp-config flag");
-        assert!(
-            !mcp_path.exists(),
-            "temp MCP config must be deleted on drop"
-        );
-
-        let evs = events.lock().unwrap().clone();
-        assert!(evs.contains(&AiEvent::Stage(AiStage::Connecting)));
-        assert!(evs.contains(&AiEvent::Stage(AiStage::Generating)));
-        assert!(evs.contains(&AiEvent::Stage(AiStage::Completed)));
-        assert!(evs.contains(&AiEvent::TextDelta("json field answer".into())));
-    }
-
-    #[test]
-    fn cli_capability_policy_and_codex_model_discovery() {
-        let bin_dir = TempDir::new().unwrap();
-        let fake_kimi = write_test_script(&bin_dir, "kimi");
-        let codex_dir = TempDir::new().unwrap();
-        fs::write(
-            codex_dir.path().join("models_cache.json"),
-            r#"{"models":[{"slug":"gpt-5","display_name":"GPT 5"}]}"#,
-        )
-        .unwrap();
-
-        let registry = AiRegistry::with_builtins().build();
-        let runner = RecordingRunner::ok("ok");
-        let env = test_env(&bin_dir);
-
-        let kimi_profile = ProviderProfile::Cli {
-            spec_id: "kimi".into(),
-            command_override: Some(fake_kimi.to_string_lossy().into_owned()),
-            args_override: None,
-            model: None,
-            working_dir: None,
-            extra_args: vec![],
-            env: vec![],
-        };
-
-        let strict_task = TaskDispatch::new("strict", "sys")
-            .with_input(TaskInput::text("hi"))
-            .with_in_process_tool(dummy_tool())
-            .with_subagent(SubagentSpec::new("sub", "desc", "inst"))
-            .with_mcp_server(McpServerSpec::stdio(
-                "srv",
-                "cmd",
-                Vec::<String>::new(),
-            ))
-            .with_capability_policy(CapabilityPolicy::Strict);
-        let err = dispatch_with(
-            &registry,
-            &kimi_profile,
-            &strict_task,
-            &runner,
-            &env,
-        )
-        .unwrap_err();
-        assert!(matches!(err, AiError::UnsupportedCapability(_)));
-
-        let best_task = TaskDispatch::new("best", "sys")
-            .with_input(TaskInput::text("hi"))
-            .with_in_process_tool(dummy_tool())
-            .with_subagent(SubagentSpec::new("sub", "desc", "inst"))
-            .with_mcp_server(McpServerSpec::stdio(
-                "srv",
-                "cmd",
-                Vec::<String>::new(),
-            ))
-            .with_capability_policy(CapabilityPolicy::BestEffort);
-        let res =
-            dispatch_with(&registry, &kimi_profile, &best_task, &runner, &env)
-                .unwrap();
-        assert_eq!(res.warnings.len(), 3);
-
-        let codex_profile = ProviderProfile::Cli {
-            spec_id: "codex".into(),
-            command_override: None,
-            args_override: None,
-            model: None,
-            working_dir: None,
-            extra_args: vec![],
-            env: vec![],
-        };
-        let disc = discover_models_with(
-            &registry,
-            &codex_profile,
-            &ProbeOptions::default(),
-            &runner,
-            &env,
-            Some(codex_dir.path()),
-        )
-        .unwrap();
-        assert_eq!(disc.models.len(), 1);
-        assert_eq!(disc.models[0].id, "gpt-5");
-    }
-
-    #[test]
-    fn cli_real_subprocess_connection_discovery_timeout_and_cancel() {
-        let bin_dir = TempDir::new().unwrap();
-        let script = write_test_script(&bin_dir, "mock-cli");
-        let cmd_str = script.to_string_lossy().into_owned();
-
-        let registry = AiRegistry::with_builtins()
-            .register_cli_spec(
-                CliSpec::new("mock-plain", "Mock Plain", "mock-cli")
-                    .with_prompt_mode(CliPromptMode::Flag("-p".into()))
-                    .with_output_format(CliOutputFormat::PlainText),
-            )
-            .build();
-        let runtime = CliRuntime::new();
-
-        let claude_profile = ProviderProfile::Cli {
-            spec_id: "claude".into(),
-            command_override: Some(cmd_str.clone()),
-            args_override: None,
-            model: None,
-            working_dir: None,
-            extra_args: vec![],
-            env: vec![],
-        };
-        let conn = runtime
-            .test_connection(
-                &registry,
-                &claude_profile,
-                &ProbeOptions::default(),
-            )
-            .unwrap();
-        assert!(conn.ok);
-        assert_eq!(conn.version.as_deref(), Some("mock-cli 2.1.0"));
-
-        for spec_id in ["opencode", "agy", "pi"] {
-            let p = ProviderProfile::Cli {
-                spec_id: spec_id.into(),
-                command_override: Some(cmd_str.clone()),
-                args_override: None,
-                model: None,
-                working_dir: None,
-                extra_args: vec![],
-                env: vec![],
-            };
-            let disc = runtime
-                .discover_models(&registry, &p, &ProbeOptions::default())
-                .unwrap();
-            let ids: Vec<&str> =
-                disc.models.iter().map(|m| m.id.as_str()).collect();
-            assert!(ids.contains(&"model-alpha"));
-            assert!(ids.contains(&"model-beta"));
-        }
-
-        let sleep_profile = ProviderProfile::Cli {
-            spec_id: "custom".into(),
-            command_override: Some(cmd_str.clone()),
-            args_override: None,
-            model: None,
-            working_dir: None,
-            extra_args: vec![],
-            env: vec![("AI_DOCK_SLEEP".into(), "1".into())],
-        };
-
-        let t_start = Instant::now();
-        let t_err = runtime
-            .dispatch(
-                &registry,
-                &sleep_profile,
-                &TaskDispatch::new("t", "s")
-                    .with_input(TaskInput::text("hi"))
-                    .with_timeout(Duration::from_millis(120)),
-            )
-            .unwrap_err();
-        assert!(matches!(t_err, AiError::Timeout(_)));
-        assert!(t_start.elapsed() < Duration::from_secs(3));
-
-        let cancel = CancelToken::new();
-        let trigger = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
-            trigger.cancel();
-        });
-        let c_start = Instant::now();
-        let c_err = runtime
-            .dispatch(
-                &registry,
-                &sleep_profile,
-                &TaskDispatch::new("c", "s")
-                    .with_input(TaskInput::text("hi"))
-                    .with_cancel(cancel)
-                    .with_timeout(Duration::from_secs(10)),
-            )
-            .unwrap_err();
-        assert!(matches!(c_err, AiError::Cancelled));
-        assert!(c_start.elapsed() < Duration::from_secs(3));
-
-        let ok_profile = ProviderProfile::Cli {
-            spec_id: "mock-plain".into(),
-            command_override: Some(cmd_str),
-            args_override: None,
-            model: None,
-            working_dir: None,
-            extra_args: vec![],
-            env: vec![],
-        };
-        let speed = runtime.probe_model(&registry, &ok_profile, "m1", None);
-        assert!(speed.ok);
-    }
-
-    #[test]
-    fn cli_goose_places_subcommand_flag_before_prompt() {
-        let bin_dir = TempDir::new().unwrap();
-        let fake_goose = write_test_script(&bin_dir, "goose");
-        let registry = AiRegistry::with_builtins().build();
-        let runner = RecordingRunner::ok("goose ok");
-        let env = test_env(&bin_dir);
-
-        let profile = ProviderProfile::Cli {
-            spec_id: "goose".into(),
-            command_override: Some(fake_goose.to_string_lossy().into_owned()),
-            args_override: None,
-            model: None,
-            working_dir: None,
-            extra_args: vec!["--profile-flag".into()],
-            env: vec![],
-        };
-
-        let isolated = TaskDispatch::new("g-iso", "")
-            .with_input(TaskInput::text("audit disk"))
-            .with_isolation(IsolationPolicy::Isolated);
-        let _ = dispatch_with(&registry, &profile, &isolated, &runner, &env)
-            .unwrap();
-
-        let shared = TaskDispatch::new("g-shared", "")
-            .with_input(TaskInput::text("audit disk"))
-            .with_isolation(IsolationPolicy::SharedHost);
-        let _ =
-            dispatch_with(&registry, &profile, &shared, &runner, &env).unwrap();
-
-        let seen = runner.seen.lock().unwrap().clone();
-        assert_eq!(
-            seen[0].args,
-            vec!["run", "-t", "audit disk", "--no-session", "--profile-flag"]
-        );
-        assert_eq!(
-            seen[1].args,
-            vec!["run", "-t", "audit disk", "--profile-flag"]
-        );
     }
 }

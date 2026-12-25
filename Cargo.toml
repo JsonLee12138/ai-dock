@@ -2,7 +2,7 @@
 name = "ai-dock"
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.100.1"
 authors = ["Json Lee <lijunsong2@gmail.com>"]
 license = "MIT"
 description = "Unified Rust AI runtime dock converging ADK, ACP, and headless CLI agents with isolated task dispatch, local tool detection, and MCP/Skills provisioning."
@@ -11,7 +11,7 @@ documentation = "https://docs.rs/ai-dock"
 readme = "README.md"
 keywords = ["ai", "agent", "acp", "adk", "mcp"]
 categories = ["api-bindings", "asynchronous", "command-line-interface", "development-tools"]
-exclude = [".github/*", "README.zh-CN.md"]
+exclude = [".github/*", ".test-cases/*", "clippy.toml", "lefthook.yml", "rust-toolchain.toml", "README.zh-CN.md"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -62,7 +62,6 @@ serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
 toml_edit = "0.22"
-zeroize = { version = "1", features = ["derive"] }
 
 # ADK runtime (feature = "adk")
 adk-agent = { version = "3.0.0", default-features = false, features = ["skills", "skills-progressive-disclosure"], optional = true }
@@ -102,6 +101,14 @@ name = "e2e_env_provisioner"
 path = "tests/e2e_env_provisioner.rs"
 
 [[test]]
+name = "qa_provision_and_tool_specs"
+path = "tests/qa_provision_and_tool_specs.rs"
+
+[[test]]
+name = "qa_holdout_verification"
+path = "tests/qa_holdout_verification.rs"
+
+[[test]]
 name = "e2e_adk_runtime"
 path = "tests/e2e_adk_runtime.rs"
 required-features = ["adk"]
@@ -130,8 +137,16 @@ http = "1"
 async-trait = "0.1"
 adk-core = "3.0.0"
 
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
 [lints.rust]
 unsafe_code = "deny"
+dead_code = "deny"
+unreachable_pub = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unfulfilled_lint_expectations = "deny"
 unused_lifetimes = "warn"
 trivial_casts = "warn"
 trivial_numeric_casts = "warn"
@@ -142,6 +157,20 @@ rust_2018_idioms = { level = "deny", priority = -1 }
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "warn", priority = -1 }
+# Anti-slop: block panic/stub shortcuts in production code
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+wildcard_imports = "deny"
+indexing_slicing = "warn"
+# Anti-suppression: force expirable #[expect(..., reason = "...")]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+# Conflicts with rustc's `unreachable_pub` on items in private modules
+redundant_pub_crate = "allow"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"

@@ -27,9 +27,12 @@ pub struct AiDock {
 
 impl AiDock {
     /// Initializes an [`AiDock`] from an [`AiRegistry`].
-    #[allow(
-        clippy::missing_const_for_fn,
-        reason = "initializes crypto provider and runtime handles when enabled"
+    #[cfg_attr(
+        not(any(feature = "adk", feature = "acp")),
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "initializes crypto provider and runtime handles when enabled"
+        )
     )]
     pub fn new(registry: AiRegistry) -> Result<Self, AiError> {
         #[cfg(feature = "adk")]
@@ -51,13 +54,13 @@ impl AiDock {
     }
 
     /// Probes all registered CLI tools on the local machine.
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains runtime-free when only cli is enabled"
-    )]
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "matches public async API signature across all feature sets"
+    #[cfg_attr(
+        not(any(feature = "adk", feature = "acp", feature = "blocking")),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "async API contract remains runtime-free when only cli is enabled"
+        )
     )]
     pub async fn detect_cli_tools(
         &self,
@@ -84,13 +87,13 @@ impl AiDock {
 
     /// Probes all registered ACP agents and adapter statuses on the local
     /// machine.
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains runtime-free when only cli is enabled"
-    )]
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "matches public async API signature across all feature sets"
+    #[cfg_attr(
+        not(any(feature = "adk", feature = "acp", feature = "blocking")),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "async API contract remains runtime-free when only cli is enabled"
+        )
     )]
     pub async fn detect_acp_agents(
         &self,
@@ -116,9 +119,13 @@ impl AiDock {
     }
 
     /// Checks whether a [`ProvisionBundle`] is already synchronized on disk.
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains runtime-free when only cli is enabled"
+    #[cfg_attr(
+        not(any(feature = "adk", feature = "acp", feature = "blocking")),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "async API contract remains runtime-free when only cli is enabled"
+        )
     )]
     pub async fn check_provision(
         &self,
@@ -149,9 +156,13 @@ impl AiDock {
     }
 
     /// Idempotently synchronizes MCP servers and skills into `target`.
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains runtime-free when only cli is enabled"
+    #[cfg_attr(
+        not(any(feature = "adk", feature = "acp", feature = "blocking")),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "async API contract remains runtime-free when only cli is enabled"
+        )
     )]
     pub async fn provision(
         &self,
@@ -182,9 +193,13 @@ impl AiDock {
     }
 
     /// Cleanly removes all artifacts provisioned under `app_namespace`.
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains runtime-free when only cli is enabled"
+    #[cfg_attr(
+        not(any(feature = "adk", feature = "acp", feature = "blocking")),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "async API contract remains runtime-free when only cli is enabled"
+        )
     )]
     pub async fn unprovision(
         &self,
@@ -215,10 +230,6 @@ impl AiDock {
     }
 
     /// Tests connectivity to the specified [`ProviderProfile`].
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains runtime-free when only cli is enabled"
-    )]
     pub async fn test_connection(
         &self,
         profile: &ProviderProfile,
@@ -229,13 +240,17 @@ impl AiDock {
 
     /// Tests connectivity to the specified [`ProviderProfile`] with custom
     /// timeout and cancellation options.
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains runtime-free when only cli is enabled"
-    )]
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "matches public async API signature across all feature sets"
+    #[cfg_attr(
+        not(any(
+            feature = "adk",
+            feature = "acp",
+            all(feature = "cli", feature = "blocking")
+        )),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "async API contract remains runtime-free when only cli is enabled"
+        )
     )]
     pub async fn test_connection_with_options(
         &self,
@@ -310,10 +325,6 @@ impl AiDock {
     }
 
     /// Discovers available models for the specified [`ProviderProfile`].
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains runtime-free when only cli is enabled"
-    )]
     pub async fn discover_models(
         &self,
         profile: &ProviderProfile,
@@ -324,13 +335,17 @@ impl AiDock {
 
     /// Discovers available models for the specified [`ProviderProfile`] with
     /// custom timeout and cancellation options.
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains runtime-free when only cli is enabled"
-    )]
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "matches public async API signature across all feature sets"
+    #[cfg_attr(
+        not(any(
+            feature = "adk",
+            feature = "acp",
+            all(feature = "cli", feature = "blocking")
+        )),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "async API contract remains runtime-free when only cli is enabled"
+        )
     )]
     pub async fn discover_models_with_options(
         &self,
@@ -406,13 +421,13 @@ impl AiDock {
 
     /// Probes ACP `initialize` capabilities, `authMethods`, and whether
     /// `session/new` succeeds without authentication.
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains uniform when acp feature is disabled"
-    )]
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "matches public async API signature across all feature sets"
+    #[cfg_attr(
+        not(feature = "acp"),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "async API contract remains uniform when acp feature is disabled"
+        )
     )]
     pub async fn probe_acp_auth(
         &self,
@@ -434,13 +449,13 @@ impl AiDock {
 
     /// Executes ACP `authenticate` for `method_id` (defaulting to a 120s
     /// timeout for interactive OAuth flows) and verifies `session/new`.
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains uniform when acp feature is disabled"
-    )]
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "matches public async API signature across all feature sets"
+    #[cfg_attr(
+        not(feature = "acp"),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "async API contract remains uniform when acp feature is disabled"
+        )
     )]
     pub async fn authenticate_acp(
         &self,
@@ -462,9 +477,13 @@ impl AiDock {
     }
 
     /// Benchmarks a list of models concurrently with optional cancellation.
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains runtime-free when only cli is enabled"
+    #[cfg_attr(
+        not(any(feature = "adk", feature = "acp")),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "async API contract remains runtime-free when only cli is enabled"
+        )
     )]
     pub async fn benchmark_models<F>(
         &self,
@@ -545,13 +564,17 @@ impl AiDock {
     }
 
     /// Dispatches an isolated task to the runtime selected by `profile`.
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains runtime-free when only cli is enabled"
-    )]
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "matches public async API signature across all feature sets"
+    #[cfg_attr(
+        not(any(
+            feature = "adk",
+            feature = "acp",
+            all(feature = "cli", feature = "blocking")
+        )),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "async API contract remains runtime-free when only cli is enabled"
+        )
     )]
     pub async fn dispatch(
         &self,
@@ -632,9 +655,13 @@ impl AiDock {
     }
 
     /// Closes and reaps a pooled persistent session by `session_key`.
-    #[allow(
-        clippy::unused_async,
-        reason = "async API contract remains runtime-free when only cli is enabled"
+    #[cfg_attr(
+        not(any(feature = "adk", feature = "acp")),
+        expect(
+            clippy::unused_async,
+            clippy::unused_async_trait_impl,
+            reason = "async API contract remains runtime-free when only cli is enabled"
+        )
     )]
     pub async fn close_persistent_session(
         &self,
@@ -736,9 +763,12 @@ const fn missing_runtime_feature(
 }
 
 #[cfg(not(any(feature = "adk", feature = "acp")))]
-#[allow(
-    clippy::missing_const_for_fn,
-    reason = "uses std::thread::scope when cli feature is enabled"
+#[cfg_attr(
+    not(feature = "cli"),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "uses std::thread::scope when cli feature is enabled"
+    )
 )]
 fn benchmark_models_sync<F>(
     dock: &AiDock,
@@ -777,14 +807,19 @@ where
                         if idx >= models.len() {
                             break;
                         }
+                        let (Some(model), Some(slot)) =
+                            (models.get(idx), slots.get(idx))
+                        else {
+                            break;
+                        };
                         let res = dock.cli.probe_model(
                             &dock.registry,
                             profile,
-                            &models[idx],
+                            model,
                             cancel,
                         );
                         on_progress(&res);
-                        let mut guard = slots[idx]
+                        let mut guard = slot
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         *guard = Some(res);

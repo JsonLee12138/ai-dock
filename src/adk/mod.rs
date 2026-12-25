@@ -1,7 +1,5 @@
 //! ADK (`adk-* 3.0.0`) API agent runtime implementation.
 
-#![allow(dead_code, reason = "wired into AiDock in Stage 2 (B6)")]
-
 mod endpoints;
 mod hooked_llm;
 mod models;
@@ -74,10 +72,6 @@ struct PersistentAdkSession {
 
 /// In-process ADK (`adk-* 3.0.0`) API runtime with persistent session pooling.
 #[derive(Clone)]
-#[allow(
-    clippy::redundant_pub_crate,
-    reason = "explicit pub(crate) visibility per AiDock runtime contract"
-)]
 pub(crate) struct AdkRuntime {
     http: reqwest::Client,
     sessions: Arc<InMemorySessionService>,
@@ -848,12 +842,13 @@ async fn seed_task_input(
                 user_id.clone(),
                 session_id.clone(),
             );
-            let split_idx = if msgs.last().is_some_and(|m| m.role == "user") {
-                msgs.len() - 1
-            } else {
-                msgs.len()
+            let (history, prompt_text) = match msgs.split_last() {
+                Some((last, rest)) if last.role == "user" => {
+                    (rest, last.content.as_str())
+                }
+                _ => (msgs.as_slice(), "Continue."),
             };
-            for msg in &msgs[..split_idx] {
+            for msg in history {
                 let (author, role) = match msg.role.as_str() {
                     "assistant" | "model" => (agent_name, "model"),
                     "system" => ("user", "system"),
@@ -871,16 +866,12 @@ async fn seed_task_input(
                     .await
                     .map_err(|err| AiError::Runtime(err.to_string()))?;
             }
-            if split_idx < msgs.len() {
-                Ok(Content::new("user").with_text(&msgs[split_idx].content))
-            } else {
-                Ok(Content::new("user").with_text("Continue."))
-            }
+            Ok(Content::new("user").with_text(prompt_text))
         }
     }
 }
 
-pub struct ResolvedAdkProfile {
+struct ResolvedAdkProfile {
     pub preset_id: String,
     pub protocol: ApiProtocol,
     pub endpoints: NormalizedEndpoints,
@@ -895,7 +886,7 @@ pub struct ResolvedAdkProfile {
     pub custom_llm_factory: Option<Arc<dyn CustomLlmFactory>>,
 }
 
-pub fn resolve_adk_profile(
+fn resolve_adk_profile(
     registry: &AiRegistry,
     profile: &ProviderProfile,
     model_override: Option<&str>,
@@ -997,7 +988,7 @@ pub fn resolve_adk_profile(
     })
 }
 
-pub async fn build_llm_for_resolved(
+async fn build_llm_for_resolved(
     resolved: &ResolvedAdkProfile,
     model: &str,
     session_id: &str,
@@ -1119,7 +1110,7 @@ pub async fn build_llm_for_resolved(
     }
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "recursive agent construction for root and nested subagents"
 )]
@@ -1254,7 +1245,7 @@ async fn build_llm_agent_inner(
         .map_err(|err| AiError::Runtime(err.to_string()))
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "passes task execution context into recursive agent builder"
 )]
@@ -1314,7 +1305,7 @@ fn build_llm_agent<'a>(
     ))
 }
 
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     reason = "maps SubagentTarget across ADK, CLI, and ACP runtimes"
 )]
@@ -1555,7 +1546,7 @@ async fn connect_mcp_servers(
 }
 
 #[cfg(not(feature = "adk-mcp"))]
-#[allow(
+#[expect(
     clippy::unused_async,
     reason = "matches async signature of adk-mcp-enabled build"
 )]
@@ -1830,7 +1821,7 @@ fn validate_safe_relative_path(rel: &str) -> Result<&Path, AiError> {
         .collect();
     if segments.is_empty()
         || segments.contains(&"..")
-        || (segments.len() == 1 && segments[0].eq_ignore_ascii_case("SKILL.md"))
+        || matches!(segments.as_slice(), [only] if only.eq_ignore_ascii_case("SKILL.md"))
     {
         return Err(AiError::InvalidConfig(format!(
             "unsafe skill resource relative path `{rel}`"
@@ -1982,142 +1973,7 @@ fn sanitize_ai_error(err: AiError, secret: &str) -> AiError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use super::{
-        AdkRuntime, build_llm_for_resolved, resolve_adk_profile,
-        skill_spec_to_document, validate_safe_relative_path,
-    };
-    use crate::api_preset::{
-        ApiAuth, ApiPreset, ApiProtocol, ApiRequestHook, AuthContext,
-    };
-    use crate::error::AiError;
-    use crate::registry::AiRegistry;
-    use crate::types::{ProviderProfile, SkillSpec};
-
-    struct DummyAuth;
-
-    #[async_trait::async_trait]
-    impl ApiAuth for DummyAuth {
-        async fn apply_auth(
-            &self,
-            _headers: &mut http::HeaderMap,
-            _ctx: &AuthContext<'_>,
-        ) -> Result<(), AiError> {
-            Ok(())
-        }
-    }
-
-    struct DummyHook;
-
-    #[async_trait::async_trait]
-    impl ApiRequestHook for DummyHook {}
-
-    #[tokio::test]
-    async fn anthropic_and_gemini_reject_unsupported_hooks_without_factory() {
-        let reg = AiRegistry::with_builtins()
-            .register_api_preset(
-                ApiPreset::new("ant-auth", "Ant Auth", ApiProtocol::Anthropic)
-                    .with_base_url("https://ant.example.com")
-                    .with_auth(Arc::new(DummyAuth)),
-            )
-            .register_api_preset(
-                ApiPreset::new("gem-hook", "Gem Hook", ApiProtocol::Gemini)
-                    .with_base_url("https://gem.example.com")
-                    .with_request_hook(Arc::new(DummyHook)),
-            )
-            .build();
-
-        let ant_profile = ProviderProfile::AdkApi {
-            preset_id: "ant-auth".into(),
-            protocol_override: None,
-            base_url_override: None,
-            api_key: Some("k".into()),
-            model: Some("claude-sonnet-4-6".into()),
-            extra_headers: vec![],
-        };
-        let ant_resolved =
-            resolve_adk_profile(&reg, &ant_profile, None).unwrap();
-        let ant_err = build_llm_for_resolved(
-            &ant_resolved,
-            "claude-sonnet-4-6",
-            "s",
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .err()
-        .unwrap();
-        assert!(matches!(ant_err, AiError::UnsupportedCapability(_)));
-
-        let gem_profile = ProviderProfile::AdkApi {
-            preset_id: "gem-hook".into(),
-            protocol_override: None,
-            base_url_override: None,
-            api_key: Some("k".into()),
-            model: Some("gemini-2.5-pro".into()),
-            extra_headers: vec![],
-        };
-        let gem_resolved =
-            resolve_adk_profile(&reg, &gem_profile, None).unwrap();
-        let gem_err = build_llm_for_resolved(
-            &gem_resolved,
-            "gemini-2.5-pro",
-            "s",
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .err()
-        .unwrap();
-        assert!(matches!(gem_err, AiError::UnsupportedCapability(_)));
-
-        let gem_hdr_profile = ProviderProfile::AdkApi {
-            preset_id: "gemini".into(),
-            protocol_override: None,
-            base_url_override: None,
-            api_key: Some("k".into()),
-            model: Some("gemini-2.5-pro".into()),
-            extra_headers: vec![("X-Custom".into(), "1".into())],
-        };
-        let gem_hdr_resolved =
-            resolve_adk_profile(&reg, &gem_hdr_profile, None).unwrap();
-        let gem_hdr_err = build_llm_for_resolved(
-            &gem_hdr_resolved,
-            "gemini-2.5-pro",
-            "s",
-            None,
-            None,
-            None,
-            false,
-        )
-        .await
-        .err()
-        .unwrap();
-        assert!(matches!(gem_hdr_err, AiError::UnsupportedCapability(_)));
-    }
-
-    #[tokio::test]
-    async fn inline_skill_with_resources_materializes_and_cleans_up_temp_dir() {
-        let mut skill = SkillSpec::inline("mem-skill", "Desc", "Body");
-        skill
-            .resources
-            .push(("references/doc.md".into(), "hello".into()));
-        let mut guards = Vec::new();
-        let doc = skill_spec_to_document(&skill, &mut guards).unwrap();
-        assert!(doc.path.is_file());
-        let parent = doc.path.parent().unwrap().to_path_buf();
-        assert!(parent.join("references").join("doc.md").is_file());
-        drop(guards);
-        assert!(!parent.exists());
-
-        let rt = AdkRuntime::new().unwrap();
-        rt.close_persistent_session("nonexistent").await.unwrap();
-    }
+    use super::validate_safe_relative_path;
 
     #[test]
     fn validate_safe_relative_path_rejects_unsafe_inputs() {

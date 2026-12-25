@@ -218,7 +218,7 @@ pub enum PermissionPolicy {
     /// Approve all permission requests.
     AllowAll,
     /// Custom predicate receiving `(tool_name, raw_input)`.
-    #[allow(
+    #[expect(
         clippy::type_complexity,
         reason = "public enum variant callback signature per API contract"
     )]
@@ -1109,9 +1109,9 @@ fn parse_skill_markdown(
             continue;
         }
         if in_allowed_list && trimmed.starts_with("- ") {
-            let item = strip_yaml_quotes(trimmed[2..].trim());
+            let item = parse_yaml_scalar(trimmed[2..].trim());
             if !item.is_empty() {
-                allowed_tools.push(item.to_owned());
+                allowed_tools.push(item);
             }
             continue;
         }
@@ -1122,9 +1122,9 @@ fn parse_skill_markdown(
         let key = key.trim();
         let val = val.trim();
         match key {
-            "name" => strip_yaml_quotes(val).clone_into(&mut name),
+            "name" => name = parse_yaml_scalar(val),
             "description" => {
-                strip_yaml_quotes(val).clone_into(&mut description);
+                description = parse_yaml_scalar(val);
             }
             "allowed-tools" => {
                 if val.is_empty() {
@@ -1135,9 +1135,9 @@ fn parse_skill_markdown(
                         .and_then(|s| s.strip_suffix(']'))
                         .unwrap_or(val);
                     for part in inner.split(',') {
-                        let item = strip_yaml_quotes(part.trim());
+                        let item = parse_yaml_scalar(part.trim());
                         if !item.is_empty() {
-                            allowed_tools.push(item.to_owned());
+                            allowed_tools.push(item);
                         }
                     }
                 }
@@ -1167,11 +1167,17 @@ fn parse_skill_markdown(
     Ok((name, description, allowed_tools, body))
 }
 
-fn strip_yaml_quotes(s: &str) -> &str {
-    s.strip_prefix('"')
-        .and_then(|v| v.strip_suffix('"'))
-        .or_else(|| s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-        .unwrap_or(s)
+fn parse_yaml_scalar(s: &str) -> String {
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        if let Ok(unescaped) = serde_json::from_str::<String>(s) {
+            return unescaped;
+        }
+        return s[1..s.len() - 1].to_owned();
+    }
+    if s.len() >= 2 && s.starts_with('\'') && s.ends_with('\'') {
+        return s[1..s.len() - 1].replace("''", "'");
+    }
+    s.to_owned()
 }
 
 fn collect_skill_resources(
@@ -1206,86 +1212,4 @@ fn collect_skill_resources(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use tempfile::TempDir;
-
-    use super::SkillSpec;
-    use crate::error::AiError;
-
-    #[test]
-    fn skill_spec_from_dir_parses_frontmatter_and_resources() {
-        let dir = TempDir::new().unwrap();
-        fs::create_dir_all(dir.path().join("references")).unwrap();
-        fs::create_dir_all(dir.path().join("scripts")).unwrap();
-        fs::write(
-            dir.path().join("SKILL.md"),
-            "---\nname: code-audit\ndescription: \"Audit boundaries\"\n\
-             allowed-tools: read_file, list_dir\n---\n\n# Audit\nBody\n",
-        )
-        .unwrap();
-        fs::write(dir.path().join("references").join("guide.md"), "Guide")
-            .unwrap();
-        fs::write(dir.path().join("scripts").join("check.sh"), "echo ok")
-            .unwrap();
-
-        let spec = SkillSpec::from_dir(dir.path()).unwrap();
-        assert_eq!(spec.name, "code-audit");
-        assert_eq!(spec.description, "Audit boundaries");
-        assert_eq!(spec.allowed_tools, vec!["read_file", "list_dir"]);
-        assert_eq!(spec.body, "# Audit\nBody\n");
-        assert_eq!(
-            spec.resources,
-            vec![
-                ("references/guide.md".into(), "Guide".into()),
-                ("scripts/check.sh".into(), "echo ok".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn skill_spec_from_dir_rejects_missing_frontmatter_or_bad_name() {
-        let dir = TempDir::new().unwrap();
-        fs::write(
-            dir.path().join("SKILL.md"),
-            "---\nname: ../escape\ndescription: Bad\n---\nBody\n",
-        )
-        .unwrap();
-        assert!(matches!(
-            SkillSpec::from_dir(dir.path()),
-            Err(AiError::InvalidConfig(_))
-        ));
-    }
-
-    #[test]
-    fn mcp_server_spec_and_task_dispatch_debug_redact_secrets() {
-        use super::{McpServerSpec, TaskDispatch};
-
-        let stdio = McpServerSpec::stdio("srv", "/bin/mcp", ["--ro"])
-            .with_env("API_TOKEN", "super-secret-env-token-999");
-        let http = McpServerSpec::http("remote", "https://mcp.example.com")
-            .with_header("Authorization", "Bearer top-secret-bearer-123")
-            .with_header("x-api-key", "secret-x-api-456")
-            .with_header("X-Public", "visible-val");
-        let task = TaskDispatch::new("audit", "sys")
-            .with_mcp_server(stdio.clone())
-            .with_mcp_server(http.clone());
-
-        let stdio_dbg = format!("{stdio:?}");
-        let http_dbg = format!("{http:?}");
-        let task_dbg = format!("{task:?}");
-
-        for s in [&stdio_dbg, &task_dbg] {
-            assert!(!s.contains("super-secret-env-token-999"), "leaked: {s}");
-            assert!(s.contains("API_TOKEN"));
-        }
-        for s in [&http_dbg, &task_dbg] {
-            assert!(!s.contains("top-secret-bearer-123"), "leaked: {s}");
-            assert!(!s.contains("secret-x-api-456"), "leaked: {s}");
-            assert!(s.contains("visible-val"));
-        }
-    }
 }

@@ -6,7 +6,7 @@
 [![docs.rs](https://docs.rs/ai-dock/badge.svg)](https://docs.rs/ai-dock)
 [![CI](https://github.com/JsonLee12138/ai-dock/actions/workflows/ci.yml/badge.svg)](https://github.com/JsonLee12138/ai-dock/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![Rust 1.95+](https://img.shields.io/badge/rust-1.95%2B-orange.svg)
+![Rust 1.100.1+](https://img.shields.io/badge/rust-1.100.1%2B-orange.svg)
 
 **English** | [简体中文](https://github.com/JsonLee12138/ai-dock/blob/main/README.zh-CN.md)
 

@@ -4,7 +4,7 @@ use crate::registry::{
     CliModelListKind, CliOutputFormat, CliPromptMode, CliSpec,
 };
 
-/// Returns all 21 built-in [`CliSpec`] definitions (6 domestic, 14 overseas,
+/// Returns all 23 built-in [`CliSpec`] definitions (6 domestic, 16 overseas,
 /// and 1 generic `custom` placeholder).
 pub(crate) fn builtin_cli_specs() -> Vec<CliSpec> {
     vec![
@@ -13,9 +13,7 @@ pub(crate) fn builtin_cli_specs() -> Vec<CliSpec> {
             .with_prompt_mode(CliPromptMode::Flag("-p".into()))
             .with_model_flag("--model")
             .with_domestic(true)
-            .with_install_hint(
-                "curl -LsSf https://code.kimi.com/install.sh | bash",
-            ),
+            .with_install_hint("npm i -g @moonshot-ai/kimi-code"),
         CliSpec::new("qwen", "Qwen Code", "qwen")
             .with_prompt_mode(CliPromptMode::Flag("-p".into()))
             .with_model_flag("-m")
@@ -41,19 +39,24 @@ pub(crate) fn builtin_cli_specs() -> Vec<CliSpec> {
             .with_model_flag("--model")
             .with_domestic(true)
             .with_install_hint("npm i -g @qoder-ai/qodercli"),
-        CliSpec::new("trae", "Trae CLI", "trae-cli")
+        CliSpec::new("trae", "Trae CLI", "traecli")
             .with_alias("traecli")
-            .with_executable("traecli")
-            .with_prompt_mode(CliPromptMode::SubcommandPositional("run".into()))
+            .with_prompt_mode(CliPromptMode::SubcommandPositional(
+                "exec".into(),
+            ))
             .with_model_flag("--model")
             .with_domestic(true)
-            .with_install_hint("pip install trae-cli"),
+            .with_install_hint(
+                "sh -c \"$(curl -fsSL https://trae.cn/trae-cli/install.sh)\"",
+            ),
         CliSpec::new("iflow", "iFlow CLI", "iflow")
             .with_prompt_mode(CliPromptMode::Flag("-p".into()))
             .with_model_flag("--model")
             .with_domestic(true)
-            .with_install_hint("npm i -g @iflow-ai/iflow-cli"),
-        // Overseas (14)
+            .with_install_hint(
+                "Deprecated (EOL 2026-04-17): migrate to npm i -g @qoder-ai/qodercli",
+            ),
+        // Overseas (16)
         CliSpec::new("claude", "Claude Code", "claude")
             .with_prompt_mode(CliPromptMode::Flag("-p".into()))
             .with_isolation_args(["--no-session-persistence"])
@@ -91,7 +94,15 @@ pub(crate) fn builtin_cli_specs() -> Vec<CliSpec> {
         CliSpec::new("agy", "Antigravity CLI", "agy")
             .with_prompt_mode(CliPromptMode::Flag("-p".into()))
             .with_isolation_args(["--disable-slash-commands"])
+            .with_read_only_args(["--mode", "plan"])
             .with_model_flag("--model")
+            .with_json_args(["--output-format", "json"])
+            .with_output_format(CliOutputFormat::JsonField(vec![
+                "result".into(),
+                "response".into(),
+                "content".into(),
+                "text".into(),
+            ]))
             .with_model_list(CliModelListKind::Subcommand {
                 args: vec!["models".into()],
             })
@@ -118,8 +129,8 @@ pub(crate) fn builtin_cli_specs() -> Vec<CliSpec> {
             .with_prompt_mode(CliPromptMode::Flag("-p".into()))
             .with_model_flag("--model")
             .with_install_hint("npm i -g @github/copilot"),
-        CliSpec::new("cursor", "Cursor Agent CLI", "agent")
-            .with_executable("cursor-agent")
+        CliSpec::new("cursor", "Cursor Agent CLI", "cursor-agent")
+            .with_executable("agent")
             .with_prompt_mode(CliPromptMode::Flag("-p".into()))
             .with_model_flag("--model")
             .with_json_args(["--output-format", "json"])
@@ -130,6 +141,16 @@ pub(crate) fn builtin_cli_specs() -> Vec<CliSpec> {
                 "text".into(),
             ]))
             .with_install_hint("curl https://cursor.com/install -fsS | bash"),
+        CliSpec::new("cline", "Cline CLI", "cline")
+            .with_prompt_mode(CliPromptMode::Positional)
+            .with_model_flag("--model")
+            .with_install_hint("npm i -g cline"),
+        CliSpec::new("vibe", "Mistral Vibe", "vibe")
+            .with_prompt_mode(CliPromptMode::Flag("-p".into()))
+            .with_model_flag("--model")
+            .with_install_hint(
+                "curl -LsSf https://mistral.ai/vibe/install.sh | bash",
+            ),
         CliSpec::new("kiro", "Kiro CLI", "kiro-cli")
             .with_prompt_mode(CliPromptMode::SubcommandPositional(
                 "chat".into(),
@@ -145,7 +166,8 @@ pub(crate) fn builtin_cli_specs() -> Vec<CliSpec> {
             .with_install_hint("Install Goose CLI (goose)"),
         CliSpec::new("amp", "Amp CLI", "amp")
             .with_prompt_mode(CliPromptMode::Flag("-x".into()))
-            .with_install_hint("npm i -g @sourcegraph/amp"),
+            .with_mcp_flag("--mcp-config")
+            .with_install_hint("npm i -g @ampcode/cli"),
         CliSpec::new("droid", "Factory Droid", "droid")
             .with_prompt_mode(CliPromptMode::SubcommandPositional(
                 "exec".into(),
@@ -155,6 +177,7 @@ pub(crate) fn builtin_cli_specs() -> Vec<CliSpec> {
         CliSpec::new("auggie", "Augment Auggie", "auggie")
             .with_prompt_mode(CliPromptMode::Flag("--print".into()))
             .with_model_flag("--model")
+            .with_mcp_flag("--mcp-config")
             .with_install_hint("npm i -g @augmentcode/auggie"),
         CliSpec::new("aider", "Aider", "aider")
             .with_prompt_mode(CliPromptMode::Flag("--message".into()))

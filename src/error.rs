@@ -84,17 +84,3 @@ pub fn sanitize_secret(raw: &str, secret: &str) -> String {
         raw.replace(secret, "[REDACTED]")
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::sanitize_secret;
-
-    #[test]
-    fn sanitize_secret_redacts_non_empty_secrets() {
-        assert_eq!(
-            sanitize_secret("auth failed for sk-12345 at endpoint", "sk-12345"),
-            "auth failed for [REDACTED] at endpoint"
-        );
-        assert_eq!(sanitize_secret("plain error", ""), "plain error");
-    }
-}

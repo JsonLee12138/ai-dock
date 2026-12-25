@@ -2,13 +2,13 @@
 
 use crate::registry::{AcpLaunchKind, AcpSpec};
 
-/// Returns all 20 built-in [`AcpSpec`] definitions (6 domestic, 13 overseas,
+/// Returns all 22 built-in [`AcpSpec`] definitions (6 domestic, 15 overseas,
 /// and 1 generic `custom` placeholder).
 pub(crate) fn builtin_acp_specs() -> Vec<AcpSpec> {
     vec![
         // Domestic (6)
-        AcpSpec::new("workbuddy", "WorkBuddy / CodeBuddy", "codebuddy")
-            .with_alias("codebuddy")
+        AcpSpec::new("codebuddy", "CodeBuddy Code", "codebuddy")
+            .with_alias("workbuddy")
             .with_default_args(["--acp"])
             .with_fallback_args(["acp"])
             .with_launch_kind(AcpLaunchKind::Native)
@@ -16,20 +16,19 @@ pub(crate) fn builtin_acp_specs() -> Vec<AcpSpec> {
             .with_install_hint("npm i -g @tencent-ai/codebuddy-code"),
         AcpSpec::new("trae", "Trae CLI", "traecli")
             .with_alias("traecli")
-            .with_executable("trae-cli")
             .with_default_args(["acp", "serve"])
             .with_fallback_args(["--acp"])
             .with_launch_kind(AcpLaunchKind::Native)
             .with_domestic(true)
-            .with_install_hint("pip install trae-cli"),
+            .with_install_hint(
+                "sh -c \"$(curl -fsSL https://trae.cn/trae-cli/install.sh)\"",
+            ),
         AcpSpec::new("kimi", "Kimi Code CLI", "kimi")
             .with_default_args(["acp"])
             .with_fallback_args(["--acp"])
             .with_launch_kind(AcpLaunchKind::Native)
             .with_domestic(true)
-            .with_install_hint(
-                "curl -LsSf https://code.kimi.com/install.sh | bash",
-            ),
+            .with_install_hint("npm i -g @moonshot-ai/kimi-code"),
         AcpSpec::new("qwen", "Qwen Code", "qwen")
             .with_default_args(["--acp"])
             .with_fallback_args(["--experimental-acp"])
@@ -49,11 +48,14 @@ pub(crate) fn builtin_acp_specs() -> Vec<AcpSpec> {
             .with_fallback_args(["--acp"])
             .with_launch_kind(AcpLaunchKind::Native)
             .with_domestic(true)
-            .with_install_hint("npm i -g @iflow-ai/iflow-cli"),
-        // Overseas (13)
+            .with_install_hint(
+                "Deprecated (EOL 2026-04-17): migrate to npm i -g @qoder-ai/qodercli",
+            ),
+        // Overseas (15)
         AcpSpec::new("agy", "Antigravity CLI", "agy")
-            .with_default_args(["acp"])
-            .with_fallback_args(["--acp"])
+            .with_executable("antigravity")
+            .with_default_args(["acp", "--process-per-session"])
+            .with_fallback_args(["acp"])
             .with_launch_kind(AcpLaunchKind::Native)
             .with_install_hint("Install Antigravity CLI (agy)"),
         AcpSpec::new("gemini", "Gemini CLI", "gemini")
@@ -85,12 +87,12 @@ pub(crate) fn builtin_acp_specs() -> Vec<AcpSpec> {
             .with_launch_kind(AcpLaunchKind::Native)
             .with_install_hint("npm i -g opencode-ai"),
         AcpSpec::new("copilot", "GitHub Copilot CLI", "copilot")
-            .with_default_args(["--acp", "--stdio"])
-            .with_fallback_args(["--acp"])
+            .with_default_args(["--acp"])
+            .with_fallback_args(["--acp", "--stdio"])
             .with_launch_kind(AcpLaunchKind::Native)
             .with_install_hint("npm i -g @github/copilot"),
-        AcpSpec::new("cursor", "Cursor Agent", "agent")
-            .with_executable("cursor-agent")
+        AcpSpec::new("cursor", "Cursor Agent", "cursor-agent")
+            .with_executable("agent")
             .with_default_args(["acp"])
             .with_fallback_args(["--acp"])
             .with_launch_kind(AcpLaunchKind::Native)
@@ -121,6 +123,16 @@ pub(crate) fn builtin_acp_specs() -> Vec<AcpSpec> {
         AcpSpec::new("vibe", "Mistral Vibe", "vibe-acp")
             .with_launch_kind(AcpLaunchKind::Native)
             .with_install_hint("Install Mistral Vibe ACP (vibe-acp)"),
+        AcpSpec::new("droid", "Factory Droid", "droid")
+            .with_default_args(["exec", "--output-format", "acp-daemon"])
+            .with_launch_kind(AcpLaunchKind::Native)
+            .with_install_hint("Install Factory Droid CLI"),
+        AcpSpec::new("amp", "Amp ACP", "amp-acp")
+            .with_launch_kind(AcpLaunchKind::CommunityAdapter {
+                base_clis: vec!["amp".into()],
+                fallback_npx: None,
+            })
+            .with_install_hint("Install amp-acp adapter"),
         // Generic custom placeholder
         custom_acp_spec(),
     ]

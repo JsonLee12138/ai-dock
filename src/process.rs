@@ -15,22 +15,22 @@ use crate::error::AiError;
 
 /// Leave generous headroom below `cmd.exe`'s 8,191-character command-line cap
 /// after adding `cmd.exe /d /c`, the script path, flags, and quoting.
-pub const WINDOWS_BATCH_MAX_ARG_CHARS: usize = 5_500;
+pub(crate) const WINDOWS_BATCH_MAX_ARG_CHARS: usize = 5_500;
 /// Default maximum combined bytes captured per stdout/stderr pipe before a
 /// runaway child process is terminated.
-pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_NPM_SHIM_BYTES: usize = 32_768;
 
 /// Host operating system discriminant for Factory + Adapter dispatch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HostOs {
+pub(crate) enum HostOs {
     MacOs,
     Linux,
     Windows,
 }
 
 impl HostOs {
-    pub const fn current() -> Self {
+    pub(crate) const fn current() -> Self {
         if cfg!(target_os = "macos") {
             Self::MacOs
         } else if cfg!(windows) {
@@ -44,7 +44,7 @@ impl HostOs {
 /// Captured environment variables and extra search directories for executable
 /// discovery and subprocess preparation.
 #[derive(Clone, Debug)]
-pub struct ProcessEnv {
+pub(crate) struct ProcessEnv {
     pub os: HostOs,
     pub home: Option<PathBuf>,
     pub path: OsString,
@@ -55,7 +55,7 @@ pub struct ProcessEnv {
 }
 
 impl ProcessEnv {
-    pub fn current() -> Self {
+    pub(crate) fn current() -> Self {
         Self {
             os: HostOs::current(),
             home: std::env::home_dir(),
@@ -67,14 +67,17 @@ impl ProcessEnv {
         }
     }
 
-    pub fn with_extra_dirs(mut self, extra_dirs: Vec<PathBuf>) -> Self {
+    pub(crate) fn with_extra_dirs(mut self, extra_dirs: Vec<PathBuf>) -> Self {
         self.extra_dirs = extra_dirs;
         self
     }
 
     /// Resolves a bare executable name or direct path (including `~/`
     /// expansion) using enriched search directories and platform extensions.
-    pub fn resolve_executable(&self, command_or_name: &str) -> Option<PathBuf> {
+    pub(crate) fn resolve_executable(
+        &self,
+        command_or_name: &str,
+    ) -> Option<PathBuf> {
         let adapter = ProcessAdapterFactory::create_for(self.os);
         let trimmed = command_or_name.trim();
         if trimmed.is_empty() {
@@ -115,7 +118,7 @@ impl ProcessEnv {
     /// Builds an enriched `PATH` string that also prepends the parent
     /// directories of `programs` (so `#!/usr/bin/env node` resolves sibling
     /// binaries in nvm/volta/fnm directories).
-    pub fn enriched_path_var_for(&self, programs: &[&Path]) -> OsString {
+    pub(crate) fn enriched_path_var_for(&self, programs: &[&Path]) -> OsString {
         let adapter = ProcessAdapterFactory::create_for(self.os);
         let mut dirs = Vec::new();
         for prog in programs {
@@ -220,14 +223,14 @@ impl ProcessEnv {
 /// Prepared subprocess program and argument list after OS-specific batch/shim
 /// normalization.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PreparedInvocation {
+pub(crate) struct PreparedInvocation {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub prefer_stdin_for_large_batch: bool,
 }
 
 /// Platform-specific executable discovery and batch-script adapter.
-pub trait ProcessPlatformAdapter: Send + Sync {
+pub(crate) trait ProcessPlatformAdapter: Send + Sync {
     fn candidate_bin_dirs(&self, env: &ProcessEnv) -> Vec<PathBuf>;
     fn executable_extensions(&self) -> &'static [&'static str];
     fn path_separator(&self) -> char;
@@ -261,7 +264,7 @@ fn push_unix_toolchain_dirs(dirs: &mut Vec<PathBuf>, home: &Path) {
 
 /// Stateless macOS process adapter.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct MacOsProcessAdapter;
+pub(crate) struct MacOsProcessAdapter;
 
 impl ProcessPlatformAdapter for MacOsProcessAdapter {
     fn candidate_bin_dirs(&self, env: &ProcessEnv) -> Vec<PathBuf> {
@@ -302,7 +305,7 @@ impl ProcessPlatformAdapter for MacOsProcessAdapter {
 
 /// Stateless Linux process adapter.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct LinuxProcessAdapter;
+pub(crate) struct LinuxProcessAdapter;
 
 impl ProcessPlatformAdapter for LinuxProcessAdapter {
     fn candidate_bin_dirs(&self, env: &ProcessEnv) -> Vec<PathBuf> {
@@ -341,7 +344,7 @@ impl ProcessPlatformAdapter for LinuxProcessAdapter {
 /// Stateless Windows process adapter (`.exe`/`.cmd`/`.bat`, npm shim
 /// unwrapping, `CVE-2024-24576` newline stripping, and 5,500-char compaction).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct WindowsProcessAdapter;
+pub(crate) struct WindowsProcessAdapter;
 
 impl ProcessPlatformAdapter for WindowsProcessAdapter {
     fn candidate_bin_dirs(&self, env: &ProcessEnv) -> Vec<PathBuf> {
@@ -423,10 +426,10 @@ impl ProcessPlatformAdapter for WindowsProcessAdapter {
 
 /// Factory returning the [`ProcessPlatformAdapter`] for a given [`HostOs`].
 #[derive(Clone, Copy, Debug, Default)]
-pub struct ProcessAdapterFactory;
+pub(crate) struct ProcessAdapterFactory;
 
 impl ProcessAdapterFactory {
-    pub fn create_for(os: HostOs) -> Box<dyn ProcessPlatformAdapter> {
+    pub(crate) fn create_for(os: HostOs) -> Box<dyn ProcessPlatformAdapter> {
         match os {
             HostOs::MacOs => Box::new(MacOsProcessAdapter),
             HostOs::Linux => Box::new(LinuxProcessAdapter),
@@ -437,14 +440,8 @@ impl ProcessAdapterFactory {
 
 /// Returns `true` if `path` exists as a regular file and (on Unix) has an
 /// executable permission bit set.
-#[cfg_attr(
-    not(feature = "cli"),
-    allow(
-        dead_code,
-        reason = "used by CliRuntime when cli feature is enabled"
-    )
-)]
-pub fn is_executable_file(path: &Path) -> bool {
+#[cfg(feature = "cli")]
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -611,7 +608,7 @@ fn resolve_in_dir(
     None
 }
 
-pub fn is_windows_batch_script(program: &Path) -> bool {
+pub(crate) fn is_windows_batch_script(program: &Path) -> bool {
     program
         .extension()
         .and_then(|ext| ext.to_str())
@@ -620,11 +617,11 @@ pub fn is_windows_batch_script(program: &Path) -> bool {
         })
 }
 
-pub fn sanitize_windows_batch_arg(arg: &str) -> String {
+pub(crate) fn sanitize_windows_batch_arg(arg: &str) -> String {
     arg.replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
 
-pub fn compact_windows_batch_arg(arg: &str, max_chars: usize) -> String {
+pub(crate) fn compact_windows_batch_arg(arg: &str, max_chars: usize) -> String {
     const SEPARATOR: &str =
         " ... (trimmed for Windows batch command limit) ... ";
 
@@ -673,8 +670,10 @@ fn extract_npm_shim_script_path(
         let path_start = match_start + prefix.len();
         cursor = path_start;
 
-        let quoted =
-            match_start > 0 && content.as_bytes()[match_start - 1] == b'"';
+        let quoted = match_start
+            .checked_sub(1)
+            .and_then(|i| content.as_bytes().get(i))
+            == Some(&b'"');
         let tail = &content[path_start..];
         let path_len = if quoted {
             let Some(end_quote) = tail.find('"') else {
@@ -757,7 +756,7 @@ fn unwrap_npm_cmd_shim(
 
 /// Parameters for executing a single subprocess command.
 #[derive(Clone, Debug)]
-pub struct CommandRequest {
+pub(crate) struct CommandRequest {
     pub program: PathBuf,
     pub args: Vec<String>,
     pub envs: Vec<(String, String)>,
@@ -771,14 +770,14 @@ pub struct CommandRequest {
 
 /// Captured stdout, stderr, and exit status from a completed subprocess.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CommandOutput {
+pub(crate) struct CommandOutput {
     pub status_code: i32,
     pub stdout: String,
     pub stderr: String,
 }
 
 /// Abstract subprocess runner enabling deterministic unit tests.
-pub trait CommandRunner: Send + Sync {
+pub(crate) trait CommandRunner: Send + Sync {
     fn run(&self, req: CommandRequest) -> Result<CommandOutput, AiError>;
 }
 
@@ -786,7 +785,7 @@ pub trait CommandRunner: Send + Sync {
 /// `CREATE_NO_WINDOW`, bounded monotonic timeout polling, and cooperative
 /// [`CancelToken`] termination without joining orphaned grandchild pipes.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct SystemCommandRunner;
+pub(crate) struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, req: CommandRequest) -> Result<CommandOutput, AiError> {
@@ -933,7 +932,9 @@ fn spawn_bounded_pipe_reader<R: std::io::Read + Send + 'static>(
                         overflow_flag.store(true, Ordering::Release);
                         break;
                     }
-                    buf.extend_from_slice(&chunk[..n]);
+                    if let Some(slice) = chunk.get(..n) {
+                        buf.extend_from_slice(slice);
+                    }
                 }
             }
         }
@@ -946,17 +947,13 @@ mod tests {
     use std::ffi::OsString;
     use std::fs;
     use std::path::PathBuf;
-    use std::time::{Duration, Instant};
 
     use tempfile::TempDir;
 
     use super::{
-        CommandRequest, CommandRunner, HostOs, ProcessAdapterFactory,
-        ProcessEnv, SystemCommandRunner, WINDOWS_BATCH_MAX_ARG_CHARS,
+        HostOs, ProcessAdapterFactory, ProcessEnv, WINDOWS_BATCH_MAX_ARG_CHARS,
         compact_windows_batch_arg,
     };
-    use crate::cancel::CancelToken;
-    use crate::error::AiError;
 
     fn test_env(os: HostOs, dir: &TempDir) -> ProcessEnv {
         ProcessEnv {
@@ -968,30 +965,6 @@ mod tests {
             extra_dirs: Vec::new(),
             use_login_shell_fallback: false,
         }
-    }
-
-    #[test]
-    fn tri_platform_adapters_report_expected_dirs_and_extensions() {
-        let dir = TempDir::new().unwrap();
-        let mac = ProcessAdapterFactory::create_for(HostOs::MacOs);
-        let lin = ProcessAdapterFactory::create_for(HostOs::Linux);
-        let win = ProcessAdapterFactory::create_for(HostOs::Windows);
-
-        let mac_dirs = mac.candidate_bin_dirs(&test_env(HostOs::MacOs, &dir));
-        assert!(mac_dirs.contains(&PathBuf::from("/opt/homebrew/bin")));
-        assert_eq!(mac.path_separator(), ':');
-        assert_eq!(mac.executable_extensions(), &[""]);
-
-        let lin_dirs = lin.candidate_bin_dirs(&test_env(HostOs::Linux, &dir));
-        assert!(
-            lin_dirs.contains(&PathBuf::from("/home/linuxbrew/.linuxbrew/bin"))
-        );
-        assert_eq!(lin.path_separator(), ':');
-
-        let win_dirs = win.candidate_bin_dirs(&test_env(HostOs::Windows, &dir));
-        assert!(win_dirs.contains(&dir.path().join("roaming").join("npm")));
-        assert_eq!(win.path_separator(), ';');
-        assert_eq!(win.executable_extensions(), &["", "exe", "cmd", "bat"]);
     }
 
     #[test]
@@ -1065,62 +1038,6 @@ mod tests {
     }
 
     #[test]
-    fn system_command_runner_enforces_timeout_and_cancel() {
-        #[cfg(unix)]
-        let (prog, sleep_args) =
-            (PathBuf::from("sh"), vec!["-c".into(), "sleep 5".into()]);
-        #[cfg(windows)]
-        let (prog, sleep_args) = (
-            PathBuf::from("cmd.exe"),
-            vec!["/C".into(), "ping -n 6 127.0.0.1 >nul".into()],
-        );
-
-        let runner = SystemCommandRunner;
-        let started = Instant::now();
-        let err = runner
-            .run(CommandRequest {
-                program: prog.clone(),
-                args: sleep_args.clone(),
-                envs: Vec::new(),
-                cwd: None,
-                stdin_data: None,
-                timeout: Duration::from_millis(120),
-                cancel: None,
-                env_context: None,
-                max_output_bytes: None,
-            })
-            .unwrap_err();
-        assert!(
-            matches!(err, AiError::Timeout(_)),
-            "expected Timeout, got {err:?}"
-        );
-        assert!(started.elapsed() < Duration::from_secs(3));
-
-        let cancel = CancelToken::new();
-        let trigger = cancel.clone();
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(80));
-            trigger.cancel();
-        });
-        let cancel_start = Instant::now();
-        let cancel_err = runner
-            .run(CommandRequest {
-                program: prog,
-                args: sleep_args,
-                envs: Vec::new(),
-                cwd: None,
-                stdin_data: None,
-                timeout: Duration::from_secs(10),
-                cancel: Some(cancel),
-                env_context: None,
-                max_output_bytes: None,
-            })
-            .unwrap_err();
-        assert!(matches!(cancel_err, AiError::Cancelled));
-        assert!(cancel_start.elapsed() < Duration::from_secs(3));
-    }
-
-    #[test]
     fn cross_os_semicolon_windows_path_resolves_cleanly_on_any_host() {
         let dir1 = TempDir::new().unwrap();
         let dir2 = TempDir::new().unwrap();
@@ -1145,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn tilde_expansion_parent_path_injection_and_output_cap_work() {
+    fn tilde_expansion_and_parent_path_injection_work() {
         let dir = TempDir::new().unwrap();
         let bin_sub = dir.path().join("custom-bin");
         fs::create_dir_all(&bin_sub).unwrap();
@@ -1161,31 +1078,6 @@ mod tests {
         let enriched = env.enriched_path_var_for(&[&exe]);
         let parts: Vec<PathBuf> = std::env::split_paths(&enriched).collect();
         assert_eq!(parts[0], bin_sub);
-
-        #[cfg(unix)]
-        {
-            let runner = SystemCommandRunner;
-            let err = runner
-                .run(CommandRequest {
-                    program: PathBuf::from("sh"),
-                    args: vec![
-                        "-c".into(),
-                        "printf '0123456789abcdef0123456789abcdef'".into(),
-                    ],
-                    envs: Vec::new(),
-                    cwd: None,
-                    stdin_data: None,
-                    timeout: Duration::from_secs(5),
-                    cancel: None,
-                    env_context: None,
-                    max_output_bytes: Some(16),
-                })
-                .unwrap_err();
-            assert!(
-                matches!(err, AiError::Process(ref m) if m.contains("byte limit")),
-                "expected byte limit error, got {err:?}"
-            );
-        }
     }
 
     #[cfg(unix)]

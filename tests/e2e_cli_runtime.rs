@@ -4,7 +4,7 @@
 mod common;
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,12 @@ use ai_dock::{
     TaskInput, ToolDef, ToolExecutor,
 };
 use tempfile::TempDir;
+
+fn write_sleeping_stub(dir: &Path, base_name: &str) -> PathBuf {
+    let unix_body = "sleep 5\nprintf '%s\\n' 'late'";
+    let windows_body = "ping -n 6 127.0.0.1 >nul\r\necho late";
+    common::write_mock_executable(dir, base_name, unix_body, windows_body)
+}
 
 struct DummyTool;
 
@@ -346,7 +352,7 @@ async fn cli_parses_plain_stream_json_and_discovers_models() {
 async fn cli_capability_policy_strict_vs_best_effort_and_cancel_timeout() {
     let bin_dir = TempDir::new().expect("bin dir");
     let stub = write_tracing_cli_stub(bin_dir.path(), "mock-kimi");
-    let slow_stub = common::write_sleeping_stub(bin_dir.path(), "mock-slow");
+    let slow_stub = write_sleeping_stub(bin_dir.path(), "mock-slow");
 
     let dock =
         AiDock::new(AiRegistry::with_builtins().build()).expect("AiDock::new");
@@ -455,7 +461,7 @@ async fn cli_timeout_with_grandchild_pipe_and_midflight_benchmark_cancel() {
         "(sleep 6) &\nsleep 6",
         "start /b ping -n 7 127.0.0.1\r\nping -n 7 127.0.0.1 >nul",
     );
-    let slow_stub = common::write_sleeping_stub(bin_dir.path(), "mock-slow-bm");
+    let slow_stub = write_sleeping_stub(bin_dir.path(), "mock-slow-bm");
 
     let dock =
         AiDock::new(AiRegistry::with_builtins().build()).expect("AiDock::new");
@@ -965,4 +971,84 @@ echo ok
         .await
         .unwrap_err();
     assert!(matches!(timeout_err, AiError::Timeout(_)));
+}
+
+#[tokio::test]
+async fn cli_goose_places_subcommand_flag_before_prompt() {
+    let bin_dir = TempDir::new().expect("bin dir");
+    let log_dir = TempDir::new().expect("log dir");
+    let args_log = log_dir.path().join("args.txt");
+
+    let unix_body = r#"
+: > "$AI_DOCK_TEST_LOG"
+for a in "$@"; do
+  printf '%s\n' "$a" >> "$AI_DOCK_TEST_LOG"
+done
+printf 'goose ok\n'
+"#;
+    let windows_body = r#"
+type nul > "%AI_DOCK_TEST_LOG%"
+:loop
+if "%~1"=="" goto done
+echo %~1>> "%AI_DOCK_TEST_LOG%"
+shift
+goto loop
+:done
+echo goose ok
+"#;
+    let fake_goose = common::write_mock_executable(
+        bin_dir.path(),
+        "goose",
+        unix_body,
+        windows_body,
+    );
+
+    let dock =
+        AiDock::new(AiRegistry::with_builtins().build()).expect("AiDock::new");
+    let profile = ProviderProfile::Cli {
+        spec_id: "goose".into(),
+        command_override: Some(fake_goose.to_string_lossy().into_owned()),
+        args_override: None,
+        model: None,
+        working_dir: None,
+        extra_args: vec!["--profile-flag".into()],
+        env: vec![(
+            "AI_DOCK_TEST_LOG".into(),
+            args_log.to_string_lossy().into_owned(),
+        )],
+    };
+
+    let isolated = TaskDispatch::new("g-iso", "")
+        .with_input(TaskInput::text("audit disk"))
+        .with_isolation(IsolationPolicy::Isolated);
+    let iso_res = dock
+        .dispatch(&profile, isolated)
+        .await
+        .expect("goose isolated");
+    assert_eq!(iso_res.text.trim(), "goose ok");
+    let iso_args: Vec<String> = fs::read_to_string(&args_log)
+        .expect("read isolated args")
+        .lines()
+        .map(|s| s.trim_end().to_owned())
+        .collect();
+    assert_eq!(
+        iso_args,
+        vec!["run", "-t", "audit disk", "--no-session", "--profile-flag"]
+    );
+
+    let shared = TaskDispatch::new("g-shared", "")
+        .with_input(TaskInput::text("audit disk"))
+        .with_isolation(IsolationPolicy::SharedHost);
+    let shared_res =
+        dock.dispatch(&profile, shared).await.expect("goose shared");
+    assert_eq!(shared_res.text.trim(), "goose ok");
+    let shared_args: Vec<String> = fs::read_to_string(&args_log)
+        .expect("read shared args")
+        .lines()
+        .map(|s| s.trim_end().to_owned())
+        .collect();
+    assert_eq!(
+        shared_args,
+        vec!["run", "-t", "audit disk", "--profile-flag"]
+    );
 }

@@ -35,7 +35,7 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_mins(3);
 /// Converts `(key, value)` header pairs from preset defaults and profile
 /// overrides into an [`http::HeaderMap`], letting later pairs override earlier
 /// ones with the same header name.
-pub fn build_header_map(
+pub(super) fn build_header_map(
     default_headers: &[(String, String)],
     extra_headers: &[(String, String)],
 ) -> Result<HeaderMap, AiError> {
@@ -58,7 +58,7 @@ pub fn build_header_map(
 }
 
 /// Configuration for [`HookedOpenAiLlm`].
-pub struct HookedOpenAiConfig {
+pub(super) struct HookedOpenAiConfig {
     pub http: reqwest::Client,
     pub preset_id: String,
     pub model: String,
@@ -75,7 +75,7 @@ pub struct HookedOpenAiConfig {
 
 /// `OpenAI`-compatible [`Llm`] client executing [`ApiAuth`] and
 /// [`ApiRequestHook`] callbacks around every request and SSE stream.
-pub struct HookedOpenAiLlm {
+pub(super) struct HookedOpenAiLlm {
     http: reqwest::Client,
     preset_id: String,
     model: String,
@@ -1225,247 +1225,4 @@ fn collect_plain_text_refs(parts: &[&Part]) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-#[cfg(test)]
-mod tests {
-    use std::collections::HashMap;
-    use std::fmt::Write as _;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
-
-    use adk_core::{Content, Llm, LlmRequest, Part};
-    use futures::StreamExt;
-    use http::{HeaderMap, HeaderValue};
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::TcpListener;
-
-    use super::{HookedOpenAiConfig, HookedOpenAiLlm, build_header_map};
-    use crate::api_preset::{
-        ApiAuth, ApiRequestContext, ApiRequestHook, AuthContext,
-    };
-    use crate::error::AiError;
-    use crate::types::{AiEvent, AiStage};
-
-    struct TestAuth {
-        token: Mutex<String>,
-        refreshes: AtomicUsize,
-    }
-
-    #[async_trait::async_trait]
-    impl ApiAuth for TestAuth {
-        async fn apply_auth(
-            &self,
-            headers: &mut HeaderMap,
-            _ctx: &AuthContext<'_>,
-        ) -> Result<(), AiError> {
-            let tok = self.token.lock().unwrap().clone();
-            headers.insert(
-                http::header::AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {tok}")).unwrap(),
-            );
-            Ok(())
-        }
-
-        async fn on_unauthorized(
-            &self,
-            _status: u16,
-            _body: &str,
-        ) -> Result<bool, AiError> {
-            self.refreshes.fetch_add(1, Ordering::Relaxed);
-            *self.token.lock().unwrap() = "good-jwt".into();
-            Ok(true)
-        }
-    }
-
-    struct TestHook;
-
-    #[async_trait::async_trait]
-    impl ApiRequestHook for TestHook {
-        async fn before_request(
-            &self,
-            ctx: &mut ApiRequestContext<'_>,
-        ) -> Result<(), AiError> {
-            ctx.headers.insert(
-                "X-Test-Session",
-                HeaderValue::from_str(ctx.session_id).unwrap(),
-            );
-            if let Some(obj) = ctx.body.as_object_mut() {
-                obj.insert("x_mutated".into(), serde_json::json!(true));
-            }
-            Ok(())
-        }
-
-        fn on_sse_comment(&self, comment: &str, emit: &dyn Fn(AiEvent)) {
-            if comment.contains("thinking") {
-                emit(AiEvent::Stage(AiStage::Thinking));
-            }
-        }
-    }
-
-    async fn spawn_one_shot_server(
-        responses: Vec<(u16, &'static str, Vec<u8>)>,
-    ) -> (String, Arc<Mutex<Vec<HashMap<String, String>>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let queue = Arc::new(Mutex::new(responses.into_iter()));
-        let seen_headers = Arc::new(Mutex::new(Vec::new()));
-        let seen_clone = Arc::clone(&seen_headers);
-
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let next = queue.lock().unwrap().next();
-                let Some((status, ct, body)) = next else {
-                    break;
-                };
-                let seen_clone = Arc::clone(&seen_clone);
-                tokio::spawn(async move {
-                    let mut reader = BufReader::new(&mut stream);
-                    let mut line = String::new();
-                    let _ = reader.read_line(&mut line).await;
-                    let mut hdrs = HashMap::new();
-                    let mut content_len = 0_usize;
-                    loop {
-                        line.clear();
-                        let _ = reader.read_line(&mut line).await;
-                        let t = line.trim_end_matches(['\r', '\n']);
-                        if t.is_empty() {
-                            break;
-                        }
-                        if let Some((k, v)) = t.split_once(':') {
-                            let kl = k.trim().to_ascii_lowercase();
-                            let vt = v.trim().to_owned();
-                            if kl == "content-length" {
-                                content_len = vt.parse().unwrap_or(0);
-                            }
-                            hdrs.insert(kl, vt);
-                        }
-                    }
-                    if content_len > 0 {
-                        let mut buf = vec![0_u8; content_len];
-                        let _ = reader.read_exact(&mut buf).await;
-                    }
-                    seen_clone.lock().unwrap().push(hdrs);
-
-                    let mut head = format!(
-                        "HTTP/1.1 {status} OK\r\nContent-Type: {ct}\r\n\
-                         Content-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(head.as_bytes()).await;
-                    let _ = stream.write_all(&body).await;
-                    head.clear();
-                });
-            }
-        });
-
-        (format!("http://{addr}"), seen_headers)
-    }
-
-    #[tokio::test]
-    async fn replays_401_retries_429_and_forwards_sse_comments_and_tool_calls()
-    {
-        let mut sse = String::new();
-        sse.push_str(": stage {\"stage\":\"thinking\"}\n\n");
-        let _ = writeln!(
-            sse,
-            "data: {}\n",
-            serde_json::json!({
-                "choices": [{
-                    "index": 0,
-                    "delta": {
-                        "reasoning_content": "hmm",
-                        "tool_calls": [{
-                            "index": 0,
-                            "id": "call_9",
-                            "type": "function",
-                            "function": { "name": "ping", "arguments": "{\"x\":" }
-                        }]
-                    },
-                    "finish_reason": null
-                }]
-            })
-        );
-        let _ = writeln!(
-            sse,
-            "data: {}\n",
-            serde_json::json!({
-                "choices": [{
-                    "index": 0,
-                    "delta": {
-                        "tool_calls": [{
-                            "index": 0,
-                            "function": { "arguments": "1}" }
-                        }]
-                    },
-                    "finish_reason": "tool_calls"
-                }]
-            })
-        );
-        sse.push_str("data: [DONE]\n\n");
-
-        let (base, seen_headers) = spawn_one_shot_server(vec![
-            (401, "application/json", b"{}".to_vec()),
-            (503, "application/json", b"{}".to_vec()),
-            (200, "text/event-stream", sse.into_bytes()),
-        ])
-        .await;
-
-        let auth = Arc::new(TestAuth {
-            token: Mutex::new("stale-jwt".into()),
-            refreshes: AtomicUsize::new(0),
-        });
-        let events = Arc::new(Mutex::new(Vec::<AiEvent>::new()));
-        let sink = Arc::clone(&events);
-
-        let llm = HookedOpenAiLlm::new(HookedOpenAiConfig {
-            http: reqwest::Client::new(),
-            preset_id: "cloud".into(),
-            model: "test-model".into(),
-            session_id: "sess-42".into(),
-            chat_completions_url: format!("{base}/v1/chat/completions"),
-            api_key: String::new(),
-            default_headers: build_header_map(&[], &[]).unwrap(),
-            auth: Some(auth.clone()),
-            request_hook: Some(Arc::new(TestHook)),
-            cancel: None,
-            on_event: Some(Arc::new(move |ev| sink.lock().unwrap().push(ev))),
-            timeout: std::time::Duration::from_secs(10),
-        });
-
-        let req = LlmRequest::new(
-            "test-model",
-            vec![Content::new("user").with_text("hello")],
-        );
-        let mut stream = llm.generate_content(req, true).await.unwrap();
-        let mut items = Vec::new();
-        while let Some(item) = stream.next().await {
-            items.push(item.unwrap());
-        }
-
-        assert_eq!(auth.refreshes.load(Ordering::Relaxed), 1);
-        assert_eq!(seen_headers.lock().unwrap().len(), 3);
-        assert_eq!(
-            seen_headers.lock().unwrap()[2]
-                .get("x-test-session")
-                .map(String::as_str),
-            Some("sess-42")
-        );
-        assert!(
-            events
-                .lock()
-                .unwrap()
-                .contains(&AiEvent::Stage(AiStage::Thinking))
-        );
-        assert!(items.iter().any(|r| {
-            r.content.as_ref().is_some_and(|c| {
-                c.parts.iter().any(|p| matches!(p, Part::Thinking { thinking, .. } if thinking == "hmm"))
-            })
-        }));
-        assert!(items.iter().any(|r| {
-            r.content.as_ref().is_some_and(|c| {
-                c.parts.iter().any(|p| matches!(p, Part::FunctionCall { name, args, .. } if name == "ping" && args["x"] == 1))
-            })
-        }));
-    }
 }

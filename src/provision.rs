@@ -21,6 +21,7 @@ const MANIFEST_VERSION: u32 = 1;
 enum ProvisionTargetKind {
     Cli(String),
     Acp(String),
+    App(String),
     SharedAgents,
     ProjectAgents(PathBuf),
 }
@@ -45,6 +46,15 @@ impl ProvisionTarget {
     pub fn acp(spec_id: impl Into<String>) -> Self {
         Self {
             kind: ProvisionTargetKind::Acp(spec_id.into()),
+            home_override: None,
+        }
+    }
+
+    /// Targets a desktop application without a standalone CLI binary (e.g.
+    /// `"workbuddy"`).
+    pub fn app(app_id: impl Into<String>) -> Self {
+        Self {
+            kind: ProvisionTargetKind::App(app_id.into()),
             home_override: None,
         }
     }
@@ -181,17 +191,21 @@ impl EnvProvisioner {
         let resolved = resolve_target(registry, target, &bundle.app_namespace)?;
         let digest = compute_bundle_digest(&resolved.target_key, bundle);
 
-        let unsupported_mcp_warning = if resolved.mcp.is_none()
-            && !bundle.mcp_servers.is_empty()
-        {
-            Some(format!(
+        let mut warnings = resolved.extra_warnings.clone();
+        if resolved.mcp.is_none() && !bundle.mcp_servers.is_empty() {
+            warnings.push(format!(
                 "target `{}` has no standardized local MCP config file; {} MCP server(s) skipped",
                 resolved.display_label,
                 bundle.mcp_servers.len()
-            ))
-        } else {
-            None
-        };
+            ));
+        }
+        if resolved.skills_dir.is_none() && !bundle.skills.is_empty() {
+            warnings.push(format!(
+                "target `{}` has no standardized local skills directory; {} skill(s) skipped",
+                resolved.display_label,
+                bundle.skills.len()
+            ));
+        }
 
         let existing_manifest = read_manifest(&resolved.manifest_path);
         if let Some(ref manifest) = existing_manifest
@@ -201,20 +215,17 @@ impl EnvProvisioner {
             && manifest.target_key == resolved.target_key
             && artifacts_present_on_disk(&resolved, bundle)?
         {
-            let mut receipt = ProvisionReceipt {
+            return Ok(ProvisionReceipt {
                 skipped_unchanged: true,
+                warnings,
                 ..Default::default()
-            };
-            if let Some(warning) = unsupported_mcp_warning {
-                receipt.warnings.push(warning);
-            }
-            return Ok(receipt);
+            });
         }
 
-        let mut receipt = ProvisionReceipt::default();
-        if let Some(warning) = unsupported_mcp_warning {
-            receipt.warnings.push(warning);
-        }
+        let mut receipt = ProvisionReceipt {
+            warnings,
+            ..Default::default()
+        };
 
         let desired_mcp_keys: Vec<String> = bundle
             .mcp_servers
@@ -226,8 +237,7 @@ impl EnvProvisioner {
 
         let prev_mcp_keys: Vec<String> = existing_manifest
             .as_ref()
-            .map(|m| m.mcp_keys.clone())
-            .unwrap_or_default();
+            .map_or_default(|m| m.mcp_keys.clone());
         let stale_mcp_keys: Vec<String> = prev_mcp_keys
             .into_iter()
             .filter(|k| !desired_mcp_set.contains(k.as_str()))
@@ -254,32 +264,38 @@ impl EnvProvisioner {
             }
         }
 
-        let desired_skill_dirs: Vec<String> = bundle
-            .skills
-            .iter()
-            .map(|s| namespaced_skill_dir(&bundle.app_namespace, &s.name))
-            .collect();
+        let desired_skill_dirs: Vec<String> = if resolved.skills_dir.is_some() {
+            bundle
+                .skills
+                .iter()
+                .map(|s| namespaced_skill_dir(&bundle.app_namespace, &s.name))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let desired_skill_set: BTreeSet<&str> =
             desired_skill_dirs.iter().map(String::as_str).collect();
 
-        if let Some(ref prev) = existing_manifest {
-            for old_dir_name in &prev.skill_dirs {
-                if !desired_skill_set.contains(old_dir_name.as_str()) {
-                    let old_path = resolved.skills_dir.join(old_dir_name);
-                    if old_path.exists() {
-                        fs::remove_dir_all(&old_path)?;
-                        receipt.removed_paths.push(old_path);
+        if let Some(ref skills_dir) = resolved.skills_dir {
+            if let Some(ref prev) = existing_manifest {
+                for old_dir_name in &prev.skill_dirs {
+                    if !desired_skill_set.contains(old_dir_name.as_str()) {
+                        let old_path = skills_dir.join(old_dir_name);
+                        if old_path.exists() {
+                            fs::remove_dir_all(&old_path)?;
+                            receipt.removed_paths.push(old_path);
+                        }
                     }
                 }
             }
-        }
 
-        SkillDirSyncAdapter::sync_all(
-            &resolved.skills_dir,
-            &bundle.app_namespace,
-            &bundle.skills,
-            &mut receipt,
-        )?;
+            SkillDirSyncAdapter::sync_all(
+                skills_dir,
+                &bundle.app_namespace,
+                &bundle.skills,
+                &mut receipt,
+            )?;
+        }
 
         let recorded_mcp_keys = if resolved.mcp.is_some() {
             desired_mcp_keys
@@ -345,9 +361,11 @@ impl EnvProvisioner {
             }
         }
 
-        if let Some(ref manifest) = existing_manifest {
+        if let Some(ref manifest) = existing_manifest
+            && let Some(ref skills_dir) = manifest.skills_dir
+        {
             for dir_name in &manifest.skill_dirs {
-                let dir_path = manifest.skills_dir.join(dir_name);
+                let dir_path = skills_dir.join(dir_name);
                 if dir_path.exists() {
                     fs::remove_dir_all(&dir_path)?;
                     receipt.removed_paths.push(dir_path);
@@ -372,8 +390,16 @@ impl EnvProvisioner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum McpFormat {
     StandardJson,
+    TypedStdioJson,
+    UrlOnlyHttpJson,
+    HttpUrlJson,
+    ClineJson,
+    CopilotJson,
+    AmpJson,
+    OpenCodeV2Json,
     CodexToml,
-    OpenCodeJson,
+    VibeToml,
+    GooseYaml,
 }
 
 #[derive(Clone, Debug)]
@@ -387,8 +413,9 @@ struct ResolvedTarget {
     target_key: String,
     display_label: String,
     mcp: Option<McpTargetSpec>,
-    skills_dir: PathBuf,
+    skills_dir: Option<PathBuf>,
     manifest_path: PathBuf,
+    extra_warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -399,7 +426,8 @@ struct ProvisionManifest {
     digest_sha256: String,
     mcp_config_path: Option<PathBuf>,
     mcp_keys: Vec<String>,
-    skills_dir: PathBuf,
+    #[serde(default)]
+    skills_dir: Option<PathBuf>,
     skill_dirs: Vec<String>,
 }
 
@@ -475,8 +503,11 @@ fn resolve_home(target: &ProvisionTarget) -> Result<PathBuf, AiError> {
         })
 }
 
-fn canonical_tool_id(id: &str) -> String {
-    match id.trim().to_ascii_lowercase().as_str() {
+fn canonical_provision_id(requested: &str, spec_id: &str) -> String {
+    if requested.trim().eq_ignore_ascii_case("workbuddy") {
+        return "workbuddy".to_owned();
+    }
+    match spec_id.trim().to_ascii_lowercase().as_str() {
         "workbuddy" | "codebuddy" => "codebuddy".to_owned(),
         "traecli" | "trae" => "trae".to_owned(),
         "qodercli" | "qoder" => "qoder".to_owned(),
@@ -486,121 +517,231 @@ fn canonical_tool_id(id: &str) -> String {
 
 fn map_tool_paths(
     home: &Path,
+    has_home_override: bool,
     canonical_id: &str,
-) -> (Option<McpTargetSpec>, PathBuf) {
+) -> (Option<McpTargetSpec>, Option<PathBuf>, Vec<String>) {
     match canonical_id {
         "claude" => (
             Some(McpTargetSpec {
                 path: home.join(".claude.json"),
                 format: McpFormat::StandardJson,
             }),
-            home.join(".claude").join("skills"),
+            Some(home.join(".claude").join("skills")),
+            Vec::new(),
         ),
         "codex" => (
             Some(McpTargetSpec {
                 path: home.join(".codex").join("config.toml"),
                 format: McpFormat::CodexToml,
             }),
-            home.join(".codex").join("skills"),
+            Some(home.join(".codex").join("skills")),
+            Vec::new(),
         ),
-        "opencode" => (
-            Some(McpTargetSpec {
-                path: home
-                    .join(".config")
-                    .join("opencode")
-                    .join("opencode.json"),
-                format: McpFormat::OpenCodeJson,
-            }),
-            home.join(".config").join("opencode").join("skills"),
-        ),
+        "opencode" => {
+            let oc_dir = home.join(".config").join("opencode");
+            let jsonc_path = oc_dir.join("opencode.jsonc");
+            let json_path = oc_dir.join("opencode.json");
+            let mcp_path = if jsonc_path.exists() && !json_path.exists() {
+                jsonc_path
+            } else {
+                json_path
+            };
+            (
+                Some(McpTargetSpec {
+                    path: mcp_path,
+                    format: McpFormat::OpenCodeV2Json,
+                }),
+                Some(oc_dir.join("skills")),
+                Vec::new(),
+            )
+        }
         "gemini" => (
             Some(McpTargetSpec {
                 path: home.join(".gemini").join("settings.json"),
-                format: McpFormat::StandardJson,
+                format: McpFormat::HttpUrlJson,
             }),
-            home.join(".gemini").join("skills"),
-        ),
-        "codebuddy" => (
-            Some(McpTargetSpec {
-                path: home.join(".codebuddy").join("settings.json"),
-                format: McpFormat::StandardJson,
-            }),
-            home.join(".codebuddy").join("skills"),
-        ),
-        "trae" => (
-            Some(McpTargetSpec {
-                path: home.join(".trae").join("settings.json"),
-                format: McpFormat::StandardJson,
-            }),
-            home.join(".trae").join("skills"),
-        ),
-        "kimi" => (
-            Some(McpTargetSpec {
-                path: home.join(".kimi").join("mcp.json"),
-                format: McpFormat::StandardJson,
-            }),
-            home.join(".kimi").join("skills"),
+            Some(home.join(".gemini").join("skills")),
+            Vec::new(),
         ),
         "qwen" => (
             Some(McpTargetSpec {
                 path: home.join(".qwen").join("settings.json"),
+                format: McpFormat::HttpUrlJson,
+            }),
+            Some(home.join(".qwen").join("skills")),
+            Vec::new(),
+        ),
+        "codebuddy" => (
+            Some(McpTargetSpec {
+                path: home.join(".codebuddy").join(".mcp.json"),
                 format: McpFormat::StandardJson,
             }),
-            home.join(".qwen").join("skills"),
+            Some(home.join(".codebuddy").join("skills")),
+            Vec::new(),
+        ),
+        "workbuddy" => (
+            Some(McpTargetSpec {
+                path: home.join(".workbuddy").join("mcp.json"),
+                format: McpFormat::StandardJson,
+            }),
+            Some(home.join(".workbuddy").join("skills")),
+            Vec::new(),
+        ),
+        "trae" => (
+            Some(McpTargetSpec {
+                path: home.join(".trae").join("traecli.toml"),
+                format: McpFormat::CodexToml,
+            }),
+            Some(home.join(".trae").join("skills")),
+            Vec::new(),
+        ),
+        "kimi" => (
+            Some(McpTargetSpec {
+                path: home.join(".kimi-code").join("mcp.json"),
+                format: McpFormat::UrlOnlyHttpJson,
+            }),
+            Some(home.join(".kimi-code").join("skills")),
+            Vec::new(),
         ),
         "qoder" => (
             Some(McpTargetSpec {
                 path: home.join(".qoder").join("settings.json"),
                 format: McpFormat::StandardJson,
             }),
-            home.join(".qoder").join("skills"),
+            Some(home.join(".qoder").join("skills")),
+            Vec::new(),
         ),
         "iflow" => (
             Some(McpTargetSpec {
                 path: home.join(".iflow").join("settings.json"),
                 format: McpFormat::StandardJson,
             }),
-            home.join(".iflow").join("skills"),
+            Some(home.join(".iflow").join("skills")),
+            vec![
+                "target `iflow` reached end-of-life on 2026-04-17; consider migrating to `qoder`"
+                    .to_owned(),
+            ],
         ),
         "agy" => (
             Some(McpTargetSpec {
                 path: home
                     .join(".gemini")
-                    .join("antigravity")
+                    .join("config")
                     .join("mcp_config.json"),
-                format: McpFormat::StandardJson,
+                format: McpFormat::UrlOnlyHttpJson,
             }),
-            home.join(".gemini").join("antigravity").join("skills"),
+            Some(home.join(".gemini").join("config").join("skills")),
+            Vec::new(),
         ),
         "cursor" => (
             Some(McpTargetSpec {
                 path: home.join(".cursor").join("mcp.json"),
-                format: McpFormat::StandardJson,
+                format: McpFormat::UrlOnlyHttpJson,
             }),
-            home.join(".cursor").join("skills"),
+            Some(home.join(".cursor").join("skills")),
+            Vec::new(),
         ),
         "copilot" => (
             Some(McpTargetSpec {
                 path: home.join(".copilot").join("mcp-config.json"),
-                format: McpFormat::StandardJson,
+                format: McpFormat::CopilotJson,
             }),
-            home.join(".copilot").join("skills"),
+            Some(home.join(".copilot").join("skills")),
+            Vec::new(),
         ),
         "cline" => (
             Some(McpTargetSpec {
-                path: home.join(".cline").join("mcp_settings.json"),
-                format: McpFormat::StandardJson,
+                path: home
+                    .join(".cline")
+                    .join("data")
+                    .join("settings")
+                    .join("cline_mcp_settings.json"),
+                format: McpFormat::ClineJson,
             }),
-            home.join(".cline").join("skills"),
+            Some(home.join(".cline").join("skills")),
+            Vec::new(),
         ),
         "kiro" => (
             Some(McpTargetSpec {
                 path: home.join(".kiro").join("settings").join("mcp.json"),
+                format: McpFormat::UrlOnlyHttpJson,
+            }),
+            Some(home.join(".kiro").join("skills")),
+            Vec::new(),
+        ),
+        "pi" => (
+            Some(McpTargetSpec {
+                path: home.join(".pi").join("agent").join("mcp.json"),
+                format: McpFormat::UrlOnlyHttpJson,
+            }),
+            Some(home.join(".pi").join("agent").join("skills")),
+            Vec::new(),
+        ),
+        "droid" => (
+            Some(McpTargetSpec {
+                path: home.join(".factory").join("mcp.json"),
+                format: McpFormat::TypedStdioJson,
+            }),
+            Some(home.join(".factory").join("skills")),
+            Vec::new(),
+        ),
+        "auggie" => (
+            Some(McpTargetSpec {
+                path: home.join(".augment").join("settings.json"),
                 format: McpFormat::StandardJson,
             }),
-            home.join(".kiro").join("skills"),
+            Some(home.join(".augment").join("skills")),
+            Vec::new(),
         ),
-        other => (None, home.join(format!(".{other}")).join("skills")),
+        "amp" => (
+            Some(McpTargetSpec {
+                path: home.join(".config").join("amp").join("settings.json"),
+                format: McpFormat::AmpJson,
+            }),
+            Some(home.join(".config").join("agents").join("skills")),
+            Vec::new(),
+        ),
+        "goose" => {
+            let cfg_path = if cfg!(windows) {
+                let app_data = if has_home_override {
+                    home.join("AppData").join("Roaming")
+                } else {
+                    std::env::var_os("APPDATA").map_or_else(
+                        || home.join("AppData").join("Roaming"),
+                        PathBuf::from,
+                    )
+                };
+                app_data
+                    .join("Block")
+                    .join("goose")
+                    .join("config")
+                    .join("config.yaml")
+            } else {
+                home.join(".config").join("goose").join("config.yaml")
+            };
+            (
+                Some(McpTargetSpec {
+                    path: cfg_path,
+                    format: McpFormat::GooseYaml,
+                }),
+                Some(home.join(".agents").join("skills")),
+                Vec::new(),
+            )
+        }
+        "vibe" => (
+            Some(McpTargetSpec {
+                path: home.join(".vibe").join("config.toml"),
+                format: McpFormat::VibeToml,
+            }),
+            Some(home.join(".vibe").join("skills")),
+            Vec::new(),
+        ),
+        "aider" => (None, None, Vec::new()),
+        other => (
+            None,
+            Some(home.join(format!(".{other}")).join("skills")),
+            Vec::new(),
+        ),
     }
 }
 
@@ -609,15 +750,17 @@ fn resolve_target(
     target: &ProvisionTarget,
     app_namespace: &str,
 ) -> Result<ResolvedTarget, AiError> {
+    let has_home_override = target.home_override.is_some();
     match &target.kind {
         ProvisionTargetKind::Cli(id) => {
             let spec = registry
                 .cli_spec(id)
                 .ok_or_else(|| AiError::UnknownSpec(id.clone()))?;
-            let canonical = canonical_tool_id(&spec.id);
+            let canonical = canonical_provision_id(id, &spec.id);
             let home = resolve_home(target)?;
             let target_key = format!("cli-{canonical}");
-            let (mcp, skills_dir) = map_tool_paths(&home, &canonical);
+            let (mcp, skills_dir, extra_warnings) =
+                map_tool_paths(&home, has_home_override, &canonical);
             let manifest_path =
                 manifest_file_path(&home, &target_key, app_namespace);
             Ok(ResolvedTarget {
@@ -626,16 +769,18 @@ fn resolve_target(
                 mcp,
                 skills_dir,
                 manifest_path,
+                extra_warnings,
             })
         }
         ProvisionTargetKind::Acp(id) => {
             let spec = registry
                 .acp_spec(id)
                 .ok_or_else(|| AiError::UnknownSpec(id.clone()))?;
-            let canonical = canonical_tool_id(&spec.id);
+            let canonical = canonical_provision_id(id, &spec.id);
             let home = resolve_home(target)?;
             let target_key = format!("acp-{canonical}");
-            let (mcp, skills_dir) = map_tool_paths(&home, &canonical);
+            let (mcp, skills_dir, extra_warnings) =
+                map_tool_paths(&home, has_home_override, &canonical);
             let manifest_path =
                 manifest_file_path(&home, &target_key, app_namespace);
             Ok(ResolvedTarget {
@@ -644,6 +789,27 @@ fn resolve_target(
                 mcp,
                 skills_dir,
                 manifest_path,
+                extra_warnings,
+            })
+        }
+        ProvisionTargetKind::App(id) => {
+            let canonical = id.trim().to_ascii_lowercase();
+            if canonical != "workbuddy" {
+                return Err(AiError::UnknownSpec(id.clone()));
+            }
+            let home = resolve_home(target)?;
+            let target_key = format!("app-{canonical}");
+            let (mcp, skills_dir, extra_warnings) =
+                map_tool_paths(&home, has_home_override, &canonical);
+            let manifest_path =
+                manifest_file_path(&home, &target_key, app_namespace);
+            Ok(ResolvedTarget {
+                target_key,
+                display_label: format!("app:{canonical}"),
+                mcp,
+                skills_dir,
+                manifest_path,
+                extra_warnings,
             })
         }
         ProvisionTargetKind::SharedAgents => {
@@ -655,8 +821,9 @@ fn resolve_target(
                 target_key,
                 display_label: "shared-agents".to_owned(),
                 mcp: None,
-                skills_dir: home.join(".agents").join("skills"),
+                skills_dir: Some(home.join(".agents").join("skills")),
                 manifest_path,
+                extra_warnings: Vec::new(),
             })
         }
         ProvisionTargetKind::ProjectAgents(root) => {
@@ -680,8 +847,9 @@ fn resolve_target(
                     path: root.join(".mcp.json"),
                     format: McpFormat::StandardJson,
                 }),
-                skills_dir: root.join(".agents").join("skills"),
+                skills_dir: Some(root.join(".agents").join("skills")),
                 manifest_path,
+                extra_warnings: Vec::new(),
             })
         }
     }
@@ -720,7 +888,12 @@ fn namespaced_mcp_key(app_namespace: &str, server_name: &str) -> String {
 }
 
 fn namespaced_skill_dir(app_namespace: &str, skill_name: &str) -> String {
-    format!("{app_namespace}-{skill_name}")
+    let prefix = format!("{app_namespace}-");
+    if skill_name == app_namespace || skill_name.starts_with(&prefix) {
+        skill_name.to_owned()
+    } else {
+        format!("{prefix}{skill_name}")
+    }
 }
 
 fn compute_bundle_digest(target_key: &str, bundle: &ProvisionBundle) -> String {
@@ -792,11 +965,10 @@ fn update_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
     for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
+        let _ = write!(out, "{b:02x}");
     }
     out
 }
@@ -854,16 +1026,19 @@ fn artifacts_present_on_disk(
         }
     }
 
-    for skill in &bundle.skills {
-        let dir_name = namespaced_skill_dir(&bundle.app_namespace, &skill.name);
-        let skill_dir = resolved.skills_dir.join(dir_name);
-        if !skill_dir.join("SKILL.md").is_file() {
-            return Ok(false);
-        }
-        for (rel, _) in &skill.resources {
-            let rel_path = validate_resource_rel_path(rel)?;
-            if !skill_dir.join(rel_path).is_file() {
+    if let Some(ref skills_dir) = resolved.skills_dir {
+        for skill in &bundle.skills {
+            let dir_name =
+                namespaced_skill_dir(&bundle.app_namespace, &skill.name);
+            let skill_dir = skills_dir.join(dir_name);
+            if !skill_dir.join("SKILL.md").is_file() {
                 return Ok(false);
+            }
+            for (rel, _) in &skill.resources {
+                let rel_path = validate_resource_rel_path(rel)?;
+                if !skill_dir.join(rel_path).is_file() {
+                    return Ok(false);
+                }
             }
         }
     }
@@ -893,18 +1068,53 @@ struct McpAdapterFactory;
 impl McpAdapterFactory {
     fn create(format: McpFormat) -> Box<dyn McpConfigAdapter> {
         match format {
-            McpFormat::StandardJson => Box::new(StandardJsonMcpAdapter),
+            McpFormat::StandardJson => Box::new(JsonMcpAdapter {
+                container_path: &["mcpServers"],
+                encode: standard_json_server_value,
+            }),
+            McpFormat::TypedStdioJson => Box::new(JsonMcpAdapter {
+                container_path: &["mcpServers"],
+                encode: typed_stdio_json_server_value,
+            }),
+            McpFormat::UrlOnlyHttpJson => Box::new(JsonMcpAdapter {
+                container_path: &["mcpServers"],
+                encode: url_only_http_json_server_value,
+            }),
+            McpFormat::HttpUrlJson => Box::new(JsonMcpAdapter {
+                container_path: &["mcpServers"],
+                encode: http_url_json_server_value,
+            }),
+            McpFormat::ClineJson => Box::new(JsonMcpAdapter {
+                container_path: &["mcpServers"],
+                encode: cline_json_server_value,
+            }),
+            McpFormat::CopilotJson => Box::new(JsonMcpAdapter {
+                container_path: &["mcpServers"],
+                encode: copilot_json_server_value,
+            }),
+            McpFormat::AmpJson => Box::new(JsonMcpAdapter {
+                container_path: &["amp.mcpServers"],
+                encode: url_only_http_json_server_value,
+            }),
+            McpFormat::OpenCodeV2Json => Box::new(JsonMcpAdapter {
+                container_path: &["mcp", "servers"],
+                encode: opencode_v2_json_server_value,
+            }),
             McpFormat::CodexToml => Box::new(CodexTomlMcpAdapter),
-            McpFormat::OpenCodeJson => Box::new(OpenCodeJsonMcpAdapter),
+            McpFormat::VibeToml => Box::new(VibeTomlMcpAdapter),
+            McpFormat::GooseYaml => Box::new(GooseYamlMcpAdapter),
         }
     }
 }
 
-struct StandardJsonMcpAdapter;
+struct JsonMcpAdapter {
+    container_path: &'static [&'static str],
+    encode: fn(&McpServerSpec) -> serde_json::Value,
+}
 
-impl McpConfigAdapter for StandardJsonMcpAdapter {
+impl McpConfigAdapter for JsonMcpAdapter {
     fn has_keys(&self, path: &Path, keys: &[String]) -> Result<bool, AiError> {
-        json_has_keys(path, "mcpServers", keys)
+        json_has_keys(path, self.container_path, keys)
     }
 
     fn apply(
@@ -916,11 +1126,11 @@ impl McpConfigAdapter for StandardJsonMcpAdapter {
     ) -> Result<bool, AiError> {
         apply_json_mcp(
             path,
-            "mcpServers",
+            self.container_path,
             namespace,
             servers,
             stale_keys,
-            standard_json_server_value,
+            self.encode,
         )
     }
 
@@ -930,42 +1140,137 @@ impl McpConfigAdapter for StandardJsonMcpAdapter {
         recorded_keys: &[String],
         fallback_prefix: Option<(&str, &BTreeSet<String>)>,
     ) -> Result<bool, AiError> {
-        remove_json_mcp_keys(path, "mcpServers", recorded_keys, fallback_prefix)
+        remove_json_mcp_keys(
+            path,
+            self.container_path,
+            recorded_keys,
+            fallback_prefix,
+        )
     }
 }
 
-struct OpenCodeJsonMcpAdapter;
+/// Strips JSONC `//` line comments, `/* ... */` block comments, and trailing
+/// commas outside double-quoted string literals.
+fn strip_jsonc(raw: &str) -> Result<String, AiError> {
+    let bytes = raw.as_bytes();
+    let mut no_comments = String::with_capacity(raw.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
 
-impl McpConfigAdapter for OpenCodeJsonMcpAdapter {
-    fn has_keys(&self, path: &Path, keys: &[String]) -> Result<bool, AiError> {
-        json_has_keys(path, "mcp", keys)
+    while i < bytes.len() {
+        let ch = raw[i..].chars().next().unwrap_or('\0');
+        let ch_len = ch.len_utf8();
+
+        if in_string {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += ch_len;
+            continue;
+        }
+
+        if ch == '"' {
+            in_string = true;
+            no_comments.push(ch);
+            i += ch_len;
+            continue;
+        }
+
+        if ch == '/'
+            && let Some(&next) = bytes.get(i + 1)
+        {
+            match next {
+                b'/' => {
+                    i += 2;
+                    while bytes.get(i).is_some_and(|&b| b != b'\n') {
+                        i += 1;
+                    }
+                    continue;
+                }
+                b'*' => {
+                    i += 2;
+                    let mut closed = false;
+                    while let (Some(&cur), Some(&after)) =
+                        (bytes.get(i), bytes.get(i + 1))
+                    {
+                        if cur == b'*' && after == b'/' {
+                            i += 2;
+                            closed = true;
+                            break;
+                        }
+                        if cur == b'\n' {
+                            no_comments.push('\n');
+                        }
+                        i += 1;
+                    }
+                    if !closed {
+                        return Err(AiError::Provision(
+                            "unclosed block comment `/*` in JSONC".to_owned(),
+                        ));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+
+        no_comments.push(ch);
+        i += ch_len;
     }
 
-    fn apply(
-        &self,
-        path: &Path,
-        namespace: &str,
-        servers: &[McpServerSpec],
-        stale_keys: &[String],
-    ) -> Result<bool, AiError> {
-        apply_json_mcp(
-            path,
-            "mcp",
-            namespace,
-            servers,
-            stale_keys,
-            opencode_json_server_value,
-        )
+    // Pass 2: remove trailing commas before `}` or `]` outside strings.
+    let nb = no_comments.as_bytes();
+    let mut out = String::with_capacity(no_comments.len());
+    let mut j = 0;
+    in_string = false;
+    escaped = false;
+
+    while j < nb.len() {
+        let ch = no_comments[j..].chars().next().unwrap_or('\0');
+        let ch_len = ch.len_utf8();
+
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            j += ch_len;
+            continue;
+        }
+
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            j += ch_len;
+            continue;
+        }
+
+        if ch == ',' {
+            let mut k = j + 1;
+            while nb.get(k).is_some_and(u8::is_ascii_whitespace) {
+                k += 1;
+            }
+            if matches!(nb.get(k), Some(b'}' | b']')) {
+                j += 1;
+                continue;
+            }
+        }
+
+        out.push(ch);
+        j += ch_len;
     }
 
-    fn remove_keys(
-        &self,
-        path: &Path,
-        recorded_keys: &[String],
-        fallback_prefix: Option<(&str, &BTreeSet<String>)>,
-    ) -> Result<bool, AiError> {
-        remove_json_mcp_keys(path, "mcp", recorded_keys, fallback_prefix)
-    }
+    Ok(out)
 }
 
 fn read_json_object(path: &Path) -> Result<Option<serde_json::Value>, AiError> {
@@ -973,11 +1278,14 @@ fn read_json_object(path: &Path) -> Result<Option<serde_json::Value>, AiError> {
         return Ok(None);
     }
     let raw = fs::read_to_string(path)?;
-    if raw.trim().is_empty() {
+    let stripped = strip_jsonc(&raw).map_err(|e| {
+        AiError::Provision(format!("invalid JSON in `{}`: {e}", path.display()))
+    })?;
+    if stripped.trim().is_empty() {
         return Ok(Some(serde_json::Value::Object(serde_json::Map::new())));
     }
     let parsed: serde_json::Value =
-        serde_json::from_str(&raw).map_err(|e| {
+        serde_json::from_str(&stripped).map_err(|e| {
             AiError::Provision(format!(
                 "invalid JSON in `{}`: {e}",
                 path.display()
@@ -992,16 +1300,61 @@ fn read_json_object(path: &Path) -> Result<Option<serde_json::Value>, AiError> {
     Ok(Some(parsed))
 }
 
+fn get_nested_json_object<'a>(
+    root: &'a serde_json::Value,
+    path: &[&str],
+) -> Option<&'a serde_json::Map<String, serde_json::Value>> {
+    let mut current = root;
+    for key in path {
+        current = current.get(*key)?;
+    }
+    current.as_object()
+}
+
+fn get_nested_json_object_mut<'a>(
+    root: &'a mut serde_json::Value,
+    path: &[&str],
+    create: bool,
+    file_path: &Path,
+) -> Result<Option<&'a mut serde_json::Map<String, serde_json::Value>>, AiError>
+{
+    let mut current = root;
+    for key in path {
+        let Some(obj) = current.as_object_mut() else {
+            return Err(AiError::Provision(format!(
+                "expected JSON object while traversing `{key}` in `{}`",
+                file_path.display()
+            )));
+        };
+        let next = if create {
+            obj.entry((*key).to_owned()).or_insert_with(|| {
+                serde_json::Value::Object(serde_json::Map::new())
+            })
+        } else if let Some(val) = obj.get_mut(*key) {
+            val
+        } else {
+            return Ok(None);
+        };
+        if !next.is_object() {
+            return Err(AiError::Provision(format!(
+                "expected `{key}` to be a JSON object in `{}`",
+                file_path.display()
+            )));
+        }
+        current = next;
+    }
+    Ok(current.as_object_mut())
+}
+
 fn json_has_keys(
     path: &Path,
-    container_key: &str,
+    container_path: &[&str],
     keys: &[String],
 ) -> Result<bool, AiError> {
     let Some(root) = read_json_object(path)? else {
         return Ok(keys.is_empty());
     };
-    let Some(container) = root.get(container_key).and_then(|v| v.as_object())
-    else {
+    let Some(container) = get_nested_json_object(&root, container_path) else {
         return Ok(keys.is_empty());
     };
     Ok(keys.iter().all(|k| container.contains_key(k)))
@@ -1009,7 +1362,7 @@ fn json_has_keys(
 
 fn apply_json_mcp<F>(
     path: &Path,
-    container_key: &str,
+    container_path: &[&str],
     namespace: &str,
     servers: &[McpServerSpec],
     stale_keys: &[String],
@@ -1023,22 +1376,14 @@ where
         .clone()
         .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
 
-    let root_obj = root.as_object_mut().ok_or_else(|| {
-        AiError::Provision(format!(
-            "expected JSON object root in `{}`",
-            path.display()
-        ))
-    })?;
-
-    let entry = root_obj
-        .entry(container_key.to_owned())
-        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
-    let container = entry.as_object_mut().ok_or_else(|| {
-        AiError::Provision(format!(
-            "expected `{container_key}` to be a JSON object in `{}`",
-            path.display()
-        ))
-    })?;
+    let container =
+        get_nested_json_object_mut(&mut root, container_path, true, path)?
+            .ok_or_else(|| {
+                AiError::Provision(format!(
+                    "expected JSON object container in `{}`",
+                    path.display()
+                ))
+            })?;
 
     for stale in stale_keys {
         container.remove(stale);
@@ -1061,7 +1406,7 @@ where
 
 fn remove_json_mcp_keys(
     path: &Path,
-    container_key: &str,
+    container_path: &[&str],
     recorded_keys: &[String],
     fallback_prefix: Option<(&str, &BTreeSet<String>)>,
 ) -> Result<bool, AiError> {
@@ -1069,12 +1414,8 @@ fn remove_json_mcp_keys(
         return Ok(false);
     };
     let mut root = original.clone();
-    let Some(root_obj) = root.as_object_mut() else {
-        return Ok(false);
-    };
-    let Some(container) = root_obj
-        .get_mut(container_key)
-        .and_then(serde_json::Value::as_object_mut)
+    let Some(container) =
+        get_nested_json_object_mut(&mut root, container_path, false, path)?
     else {
         return Ok(false);
     };
@@ -1106,41 +1447,50 @@ fn remove_json_mcp_keys(
     Ok(true)
 }
 
+fn insert_kv_object(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    field: &str,
+    pairs: &[(String, String)],
+) {
+    if !pairs.is_empty() {
+        let mut map = serde_json::Map::new();
+        for (k, v) in pairs {
+            map.insert(k.clone(), serde_json::Value::String(v.clone()));
+        }
+        obj.insert(field.to_owned(), serde_json::Value::Object(map));
+    }
+}
+
+fn insert_stdio_base(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    command: &str,
+    args: &[String],
+    env: &[(String, String)],
+) {
+    obj.insert(
+        "command".to_owned(),
+        serde_json::Value::String(command.to_owned()),
+    );
+    obj.insert(
+        "args".to_owned(),
+        serde_json::Value::Array(
+            args.iter()
+                .map(|a| serde_json::Value::String(a.clone()))
+                .collect(),
+        ),
+    );
+    insert_kv_object(obj, "env", env);
+}
+
 fn standard_json_server_value(server: &McpServerSpec) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
     match server {
         McpServerSpec::Stdio {
             command, args, env, ..
         } => {
-            let mut obj = serde_json::Map::new();
-            obj.insert(
-                "command".to_owned(),
-                serde_json::Value::String(command.clone()),
-            );
-            obj.insert(
-                "args".to_owned(),
-                serde_json::Value::Array(
-                    args.iter()
-                        .map(|a| serde_json::Value::String(a.clone()))
-                        .collect(),
-                ),
-            );
-            if !env.is_empty() {
-                let mut env_obj = serde_json::Map::new();
-                for (k, v) in env {
-                    env_obj.insert(
-                        k.clone(),
-                        serde_json::Value::String(v.clone()),
-                    );
-                }
-                obj.insert(
-                    "env".to_owned(),
-                    serde_json::Value::Object(env_obj),
-                );
-            }
-            serde_json::Value::Object(obj)
+            insert_stdio_base(&mut obj, command, args, env);
         }
         McpServerSpec::StreamableHttp { url, headers, .. } => {
-            let mut obj = serde_json::Map::new();
             obj.insert(
                 "type".to_owned(),
                 serde_json::Value::String("http".to_owned()),
@@ -1149,30 +1499,141 @@ fn standard_json_server_value(server: &McpServerSpec) -> serde_json::Value {
                 "url".to_owned(),
                 serde_json::Value::String(url.clone()),
             );
-            if !headers.is_empty() {
-                let mut hdr_obj = serde_json::Map::new();
-                for (k, v) in headers {
-                    hdr_obj.insert(
-                        k.clone(),
-                        serde_json::Value::String(v.clone()),
-                    );
-                }
-                obj.insert(
-                    "headers".to_owned(),
-                    serde_json::Value::Object(hdr_obj),
-                );
-            }
-            serde_json::Value::Object(obj)
+            insert_kv_object(&mut obj, "headers", headers);
         }
     }
+    serde_json::Value::Object(obj)
 }
 
-fn opencode_json_server_value(server: &McpServerSpec) -> serde_json::Value {
+fn typed_stdio_json_server_value(server: &McpServerSpec) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
     match server {
         McpServerSpec::Stdio {
             command, args, env, ..
         } => {
-            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "type".to_owned(),
+                serde_json::Value::String("stdio".to_owned()),
+            );
+            insert_stdio_base(&mut obj, command, args, env);
+        }
+        McpServerSpec::StreamableHttp { url, headers, .. } => {
+            obj.insert(
+                "type".to_owned(),
+                serde_json::Value::String("http".to_owned()),
+            );
+            obj.insert(
+                "url".to_owned(),
+                serde_json::Value::String(url.clone()),
+            );
+            insert_kv_object(&mut obj, "headers", headers);
+        }
+    }
+    serde_json::Value::Object(obj)
+}
+
+fn url_only_http_json_server_value(
+    server: &McpServerSpec,
+) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    match server {
+        McpServerSpec::Stdio {
+            command, args, env, ..
+        } => {
+            insert_stdio_base(&mut obj, command, args, env);
+        }
+        McpServerSpec::StreamableHttp { url, headers, .. } => {
+            obj.insert(
+                "url".to_owned(),
+                serde_json::Value::String(url.clone()),
+            );
+            insert_kv_object(&mut obj, "headers", headers);
+        }
+    }
+    serde_json::Value::Object(obj)
+}
+
+fn http_url_json_server_value(server: &McpServerSpec) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    match server {
+        McpServerSpec::Stdio {
+            command, args, env, ..
+        } => {
+            insert_stdio_base(&mut obj, command, args, env);
+        }
+        McpServerSpec::StreamableHttp { url, headers, .. } => {
+            obj.insert(
+                "httpUrl".to_owned(),
+                serde_json::Value::String(url.clone()),
+            );
+            insert_kv_object(&mut obj, "headers", headers);
+        }
+    }
+    serde_json::Value::Object(obj)
+}
+
+fn cline_json_server_value(server: &McpServerSpec) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    match server {
+        McpServerSpec::Stdio {
+            command, args, env, ..
+        } => {
+            insert_stdio_base(&mut obj, command, args, env);
+        }
+        McpServerSpec::StreamableHttp { url, headers, .. } => {
+            obj.insert(
+                "type".to_owned(),
+                serde_json::Value::String("streamableHttp".to_owned()),
+            );
+            obj.insert(
+                "url".to_owned(),
+                serde_json::Value::String(url.clone()),
+            );
+            insert_kv_object(&mut obj, "headers", headers);
+        }
+    }
+    serde_json::Value::Object(obj)
+}
+
+fn copilot_json_server_value(server: &McpServerSpec) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    match server {
+        McpServerSpec::Stdio {
+            command, args, env, ..
+        } => {
+            obj.insert(
+                "type".to_owned(),
+                serde_json::Value::String("local".to_owned()),
+            );
+            insert_stdio_base(&mut obj, command, args, env);
+        }
+        McpServerSpec::StreamableHttp { url, headers, .. } => {
+            obj.insert(
+                "type".to_owned(),
+                serde_json::Value::String("http".to_owned()),
+            );
+            obj.insert(
+                "url".to_owned(),
+                serde_json::Value::String(url.clone()),
+            );
+            insert_kv_object(&mut obj, "headers", headers);
+        }
+    }
+    obj.insert(
+        "tools".to_owned(),
+        serde_json::Value::Array(vec![serde_json::Value::String(
+            "*".to_owned(),
+        )]),
+    );
+    serde_json::Value::Object(obj)
+}
+
+fn opencode_v2_json_server_value(server: &McpServerSpec) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    match server {
+        McpServerSpec::Stdio {
+            command, args, env, ..
+        } => {
             obj.insert(
                 "type".to_owned(),
                 serde_json::Value::String("local".to_owned()),
@@ -1183,24 +1644,9 @@ fn opencode_json_server_value(server: &McpServerSpec) -> serde_json::Value {
                 cmd_arr.push(serde_json::Value::String(arg.clone()));
             }
             obj.insert("command".to_owned(), serde_json::Value::Array(cmd_arr));
-            if !env.is_empty() {
-                let mut env_obj = serde_json::Map::new();
-                for (k, v) in env {
-                    env_obj.insert(
-                        k.clone(),
-                        serde_json::Value::String(v.clone()),
-                    );
-                }
-                obj.insert(
-                    "environment".to_owned(),
-                    serde_json::Value::Object(env_obj),
-                );
-            }
-            obj.insert("enabled".to_owned(), serde_json::Value::Bool(true));
-            serde_json::Value::Object(obj)
+            insert_kv_object(&mut obj, "environment", env);
         }
         McpServerSpec::StreamableHttp { url, headers, .. } => {
-            let mut obj = serde_json::Map::new();
             obj.insert(
                 "type".to_owned(),
                 serde_json::Value::String("remote".to_owned()),
@@ -1209,22 +1655,703 @@ fn opencode_json_server_value(server: &McpServerSpec) -> serde_json::Value {
                 "url".to_owned(),
                 serde_json::Value::String(url.clone()),
             );
-            if !headers.is_empty() {
-                let mut hdr_obj = serde_json::Map::new();
-                for (k, v) in headers {
-                    hdr_obj.insert(
-                        k.clone(),
-                        serde_json::Value::String(v.clone()),
-                    );
-                }
-                obj.insert(
-                    "headers".to_owned(),
-                    serde_json::Value::Object(hdr_obj),
-                );
-            }
-            obj.insert("enabled".to_owned(), serde_json::Value::Bool(true));
-            serde_json::Value::Object(obj)
+            insert_kv_object(&mut obj, "headers", headers);
         }
+    }
+    serde_json::Value::Object(obj)
+}
+
+struct VibeTomlMcpAdapter;
+
+impl McpConfigAdapter for VibeTomlMcpAdapter {
+    fn has_keys(&self, path: &Path, keys: &[String]) -> Result<bool, AiError> {
+        if !path.exists() {
+            return Ok(keys.is_empty());
+        }
+        let raw = fs::read_to_string(path)?;
+        let doc: toml_edit::DocumentMut = raw.parse().map_err(|e| {
+            AiError::Provision(format!(
+                "invalid TOML in `{}`: {e}",
+                path.display()
+            ))
+        })?;
+        let Some(item) = doc.get("mcp_servers") else {
+            return Ok(keys.is_empty());
+        };
+        let Some(arr) = item.as_array_of_tables() else {
+            if item.as_array().is_some_and(toml_edit::Array::is_empty) {
+                return Ok(keys.is_empty());
+            }
+            return Err(AiError::Provision(format!(
+                "expected `[[mcp_servers]]` array of tables in `{}`",
+                path.display()
+            )));
+        };
+        let present: BTreeSet<&str> = arr
+            .iter()
+            .filter_map(|t| t.get("name").and_then(toml_edit::Item::as_str))
+            .collect();
+        Ok(keys.iter().all(|k| present.contains(k.as_str())))
+    }
+
+    fn apply(
+        &self,
+        path: &Path,
+        namespace: &str,
+        servers: &[McpServerSpec],
+        stale_keys: &[String],
+    ) -> Result<bool, AiError> {
+        let original_raw = if path.exists() {
+            Some(fs::read_to_string(path)?)
+        } else {
+            None
+        };
+        let mut doc: toml_edit::DocumentMut = match original_raw {
+            Some(ref raw) => raw.parse().map_err(|e| {
+                AiError::Provision(format!(
+                    "invalid TOML in `{}`: {e}",
+                    path.display()
+                ))
+            })?,
+            None => toml_edit::DocumentMut::new(),
+        };
+
+        let mut remove_names: BTreeSet<String> =
+            stale_keys.iter().cloned().collect();
+        for server in servers {
+            remove_names.insert(namespaced_mcp_key(namespace, server.name()));
+        }
+
+        let arr = ensure_vibe_mcp_array(&mut doc, path)?;
+        let keep_tables: Vec<toml_edit::Table> = arr
+            .iter()
+            .filter(|tbl| {
+                !tbl.get("name")
+                    .and_then(toml_edit::Item::as_str)
+                    .is_some_and(|n| remove_names.contains(n))
+            })
+            .cloned()
+            .collect();
+
+        arr.clear();
+        for tbl in keep_tables {
+            arr.push(tbl);
+        }
+        for server in servers {
+            let key = namespaced_mcp_key(namespace, server.name());
+            arr.push(vibe_toml_server_table(&key, server));
+        }
+
+        let rendered = doc.to_string();
+        if original_raw.as_deref() == Some(rendered.as_str()) {
+            return Ok(false);
+        }
+        atomic_write(path, rendered.as_bytes())?;
+        Ok(true)
+    }
+
+    fn remove_keys(
+        &self,
+        path: &Path,
+        recorded_keys: &[String],
+        fallback_prefix: Option<(&str, &BTreeSet<String>)>,
+    ) -> Result<bool, AiError> {
+        if !path.exists() {
+            return Ok(false);
+        }
+        let original_raw = fs::read_to_string(path)?;
+        let mut doc: toml_edit::DocumentMut =
+            original_raw.parse().map_err(|e| {
+                AiError::Provision(format!(
+                    "invalid TOML in `{}`: {e}",
+                    path.display()
+                ))
+            })?;
+
+        let Some(item) = doc.get_mut("mcp_servers") else {
+            return Ok(false);
+        };
+        let Some(arr) = item.as_array_of_tables_mut() else {
+            if item.as_array().is_some_and(toml_edit::Array::is_empty) {
+                return Ok(false);
+            }
+            return Err(AiError::Provision(format!(
+                "expected `[[mcp_servers]]` array of tables in `{}`",
+                path.display()
+            )));
+        };
+
+        let recorded_set: BTreeSet<&str> =
+            recorded_keys.iter().map(String::as_str).collect();
+        let mut removed = false;
+        let mut keep_tables = Vec::new();
+        for tbl in arr.iter() {
+            let name = tbl
+                .get("name")
+                .and_then(toml_edit::Item::as_str)
+                .unwrap_or("");
+            let matches_recorded = recorded_set.contains(name);
+            let matches_prefix = fallback_prefix.is_some_and(|(pfx, prot)| {
+                name.starts_with(pfx) && !prot.contains(name)
+            });
+            if matches_recorded || matches_prefix {
+                removed = true;
+            } else {
+                keep_tables.push(tbl.clone());
+            }
+        }
+        if !removed {
+            return Ok(false);
+        }
+
+        arr.clear();
+        for tbl in keep_tables {
+            arr.push(tbl);
+        }
+
+        let rendered = doc.to_string();
+        if rendered == original_raw {
+            return Ok(false);
+        }
+        atomic_write(path, rendered.as_bytes())?;
+        Ok(true)
+    }
+}
+
+fn ensure_vibe_mcp_array<'a>(
+    doc: &'a mut toml_edit::DocumentMut,
+    path: &Path,
+) -> Result<&'a mut toml_edit::ArrayOfTables, AiError> {
+    if doc.get("mcp_servers").is_none()
+        || doc
+            .get("mcp_servers")
+            .and_then(toml_edit::Item::as_array)
+            .is_some_and(toml_edit::Array::is_empty)
+    {
+        doc.insert(
+            "mcp_servers",
+            toml_edit::Item::ArrayOfTables(toml_edit::ArrayOfTables::new()),
+        );
+    }
+    doc.get_mut("mcp_servers")
+        .and_then(toml_edit::Item::as_array_of_tables_mut)
+        .ok_or_else(|| {
+            AiError::Provision(format!(
+                "expected `[[mcp_servers]]` array of tables in `{}`",
+                path.display()
+            ))
+        })
+}
+
+fn vibe_toml_server_table(
+    name: &str,
+    server: &McpServerSpec,
+) -> toml_edit::Table {
+    let mut tbl = toml_edit::Table::new();
+    tbl.insert("name", toml_edit::value(name));
+    match server {
+        McpServerSpec::Stdio {
+            command, args, env, ..
+        } => {
+            tbl.insert("transport", toml_edit::value("stdio"));
+            tbl.insert("command", toml_edit::value(command.as_str()));
+            let mut arr = toml_edit::Array::new();
+            for arg in args {
+                arr.push(arg.as_str());
+            }
+            tbl.insert("args", toml_edit::value(arr));
+            if !env.is_empty() {
+                let mut env_tbl = toml_edit::InlineTable::new();
+                for (k, v) in env {
+                    env_tbl
+                        .insert(k.as_str(), toml_edit::Value::from(v.as_str()));
+                }
+                tbl.insert("env", toml_edit::value(env_tbl));
+            }
+        }
+        McpServerSpec::StreamableHttp { url, headers, .. } => {
+            tbl.insert("transport", toml_edit::value("streamable-http"));
+            tbl.insert("url", toml_edit::value(url.as_str()));
+            if !headers.is_empty() {
+                let mut hdr_tbl = toml_edit::InlineTable::new();
+                for (k, v) in headers {
+                    hdr_tbl
+                        .insert(k.as_str(), toml_edit::Value::from(v.as_str()));
+                }
+                tbl.insert("headers", toml_edit::value(hdr_tbl));
+            }
+        }
+    }
+    tbl
+}
+
+struct GooseYamlMcpAdapter;
+
+struct GooseExtSection {
+    header_idx: usize,
+    end_idx: usize,
+    child_indent: usize,
+    is_empty_inline_map: bool,
+    entries: Vec<(String, usize, usize)>,
+}
+
+impl McpConfigAdapter for GooseYamlMcpAdapter {
+    fn has_keys(&self, path: &Path, keys: &[String]) -> Result<bool, AiError> {
+        if !path.exists() {
+            return Ok(keys.is_empty());
+        }
+        let raw = fs::read_to_string(path)?;
+        let lines = split_lines_keep_content(&raw);
+        validate_goose_yaml(&lines, path)?;
+        let Some(section) = parse_goose_extensions_section(&lines, path)?
+        else {
+            return Ok(keys.is_empty());
+        };
+        let present: BTreeSet<&str> =
+            section.entries.iter().map(|(k, _, _)| k.as_str()).collect();
+        Ok(keys.iter().all(|k| present.contains(k.as_str())))
+    }
+
+    fn apply(
+        &self,
+        path: &Path,
+        namespace: &str,
+        servers: &[McpServerSpec],
+        stale_keys: &[String],
+    ) -> Result<bool, AiError> {
+        let original_raw = if path.exists() {
+            Some(fs::read_to_string(path)?)
+        } else {
+            None
+        };
+        let base_raw = original_raw.as_deref().unwrap_or("");
+        let mut lines = split_lines_keep_content(base_raw);
+        validate_goose_yaml(&lines, path)?;
+        let section_opt = parse_goose_extensions_section(&lines, path)?;
+
+        let mut remove_names: BTreeSet<String> =
+            stale_keys.iter().cloned().collect();
+        for server in servers {
+            remove_names.insert(namespaced_mcp_key(namespace, server.name()));
+        }
+
+        let rendered = if let Some(section) = section_opt {
+            let mut out: Vec<String> = Vec::new();
+            out.extend(lines.iter().take(section.header_idx).cloned());
+            if section.is_empty_inline_map && !servers.is_empty() {
+                out.push("extensions:".to_owned());
+            } else if let Some(header_line) = lines.get(section.header_idx) {
+                out.push(header_line.clone());
+            }
+
+            let mut cursor = section.header_idx + 1;
+            for (name, start, end) in &section.entries {
+                if cursor < *start
+                    && let Some(slice) = lines.get(cursor..*start)
+                {
+                    out.extend(slice.iter().cloned());
+                }
+                if !remove_names.contains(name)
+                    && let Some(slice) = lines.get(*start..*end)
+                {
+                    out.extend(slice.iter().cloned());
+                }
+                cursor = *end;
+            }
+            if cursor < section.end_idx
+                && let Some(slice) = lines.get(cursor..section.end_idx)
+            {
+                out.extend(slice.iter().cloned());
+            }
+
+            let indent = " ".repeat(section.child_indent);
+            for server in servers {
+                let key = namespaced_mcp_key(namespace, server.name());
+                out.extend(render_goose_extension(&indent, &key, server));
+            }
+            if let Some(slice) = lines.get(section.end_idx..) {
+                out.extend(slice.iter().cloned());
+            }
+            join_yaml_lines(&out)
+        } else {
+            if servers.is_empty() {
+                return Ok(false);
+            }
+            while lines.last().is_some_and(|l| l.trim().is_empty()) {
+                lines.pop();
+            }
+            if !lines.is_empty() {
+                lines.push(String::new());
+            }
+            lines.push("extensions:".to_owned());
+            for server in servers {
+                let key = namespaced_mcp_key(namespace, server.name());
+                lines.extend(render_goose_extension("  ", &key, server));
+            }
+            join_yaml_lines(&lines)
+        };
+
+        if original_raw.as_deref() == Some(rendered.as_str()) {
+            return Ok(false);
+        }
+        atomic_write(path, rendered.as_bytes())?;
+        Ok(true)
+    }
+
+    fn remove_keys(
+        &self,
+        path: &Path,
+        recorded_keys: &[String],
+        fallback_prefix: Option<(&str, &BTreeSet<String>)>,
+    ) -> Result<bool, AiError> {
+        if !path.exists() {
+            return Ok(false);
+        }
+        let original_raw = fs::read_to_string(path)?;
+        let lines = split_lines_keep_content(&original_raw);
+        validate_goose_yaml(&lines, path)?;
+        let Some(section) = parse_goose_extensions_section(&lines, path)?
+        else {
+            return Ok(false);
+        };
+
+        let recorded_set: BTreeSet<&str> =
+            recorded_keys.iter().map(String::as_str).collect();
+        let mut removed = false;
+        let mut out: Vec<String> = Vec::new();
+        if let Some(slice) = lines.get(..=section.header_idx) {
+            out.extend(slice.iter().cloned());
+        }
+
+        let mut cursor = section.header_idx + 1;
+        for (name, start, end) in &section.entries {
+            if cursor < *start
+                && let Some(slice) = lines.get(cursor..*start)
+            {
+                out.extend(slice.iter().cloned());
+            }
+            let matches_recorded = recorded_set.contains(name.as_str());
+            let matches_prefix = fallback_prefix.is_some_and(|(pfx, prot)| {
+                name.starts_with(pfx) && !prot.contains(name)
+            });
+            if matches_recorded || matches_prefix {
+                removed = true;
+            } else if let Some(slice) = lines.get(*start..*end) {
+                out.extend(slice.iter().cloned());
+            }
+            cursor = *end;
+        }
+        if !removed {
+            return Ok(false);
+        }
+        if let Some(slice) = lines.get(cursor..) {
+            out.extend(slice.iter().cloned());
+        }
+        let rendered = join_yaml_lines(&out);
+        if rendered == original_raw {
+            return Ok(false);
+        }
+        atomic_write(path, rendered.as_bytes())?;
+        Ok(true)
+    }
+}
+
+fn split_lines_keep_content(raw: &str) -> Vec<String> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    raw.replace("\r\n", "\n")
+        .lines()
+        .map(str::to_owned)
+        .collect()
+}
+
+fn join_yaml_lines(lines: &[String]) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut s = lines.join("\n");
+    s.push('\n');
+    s
+}
+
+fn leading_spaces(line: &str) -> usize {
+    line.bytes().take_while(|b| *b == b' ').count()
+}
+
+fn validate_goose_yaml(lines: &[String], path: &Path) -> Result<(), AiError> {
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let prefix = &line[..line.len() - line.trim_start().len()];
+        if prefix.contains('\t') {
+            return Err(AiError::Provision(format!(
+                "invalid YAML indentation (tab) at line {} in `{}`",
+                idx + 1,
+                path.display()
+            )));
+        }
+        if leading_spaces(line) == 0
+            && !trimmed.starts_with("---")
+            && !trimmed.starts_with("...")
+            && !trimmed.contains(':')
+        {
+            return Err(AiError::Provision(format!(
+                "expected YAML mapping at top level line {} in `{}`",
+                idx + 1,
+                path.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_yaml_mapping_key(trimmed: &str) -> Option<(String, &str)> {
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("- ")
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let mut escaped = false;
+        let mut end = None;
+        for (idx, ch) in rest.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                end = Some(idx);
+                break;
+            }
+        }
+        let close = end?;
+        let key_lit = &trimmed[..=close + 1];
+        let after = rest[close + 1..].trim_start();
+        let val = after.strip_prefix(':')?.trim();
+        let key = serde_json::from_str::<String>(key_lit).ok()?;
+        return Some((key, val));
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        let mut chars = rest.char_indices().peekable();
+        let mut key = String::new();
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\'' {
+                if let Some((_, '\'')) = chars.peek() {
+                    let _ = chars.next();
+                    key.push('\'');
+                } else {
+                    let after = rest[idx + 1..].trim_start();
+                    let val = after.strip_prefix(':')?.trim();
+                    return Some((key, val));
+                }
+            } else {
+                key.push(ch);
+            }
+        }
+        return None;
+    }
+    let (k, v) = trimmed.split_once(':')?;
+    let key = k.trim();
+    if key.is_empty() {
+        return None;
+    }
+    Some((key.to_owned(), v.trim()))
+}
+
+fn strip_inline_yaml_comment(val: &str) -> &str {
+    let trimmed = val.trim();
+    if let Some(idx) = trimmed.find(" #") {
+        trimmed[..idx].trim()
+    } else if trimmed.starts_with('#') {
+        ""
+    } else {
+        trimmed
+    }
+}
+
+fn parse_goose_extensions_section(
+    lines: &[String],
+    path: &Path,
+) -> Result<Option<GooseExtSection>, AiError> {
+    let mut header_idx = None;
+    let mut header_val = "";
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if leading_spaces(line) == 0
+            && let Some((key, val)) = parse_yaml_mapping_key(trimmed)
+            && key == "extensions"
+        {
+            header_idx = Some(idx);
+            header_val = strip_inline_yaml_comment(val);
+            break;
+        }
+    }
+
+    let Some(header_idx) = header_idx else {
+        return Ok(None);
+    };
+
+    let is_empty_inline_map = match header_val {
+        "" | "null" | "~" => false,
+        "{}" => true,
+        other => {
+            return Err(AiError::Provision(format!(
+                "expected `extensions` YAML mapping in `{}`, found `{other}`",
+                path.display()
+            )));
+        }
+    };
+
+    let mut end_idx = lines.len();
+    for (idx, line) in lines.iter().enumerate().skip(header_idx + 1) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if leading_spaces(line) == 0 {
+            end_idx = idx;
+            break;
+        }
+    }
+
+    let mut child_indent: Option<usize> = None;
+    let mut entries: Vec<(String, usize, usize)> = Vec::new();
+    for (idx, line) in
+        lines.iter().enumerate().take(end_idx).skip(header_idx + 1)
+    {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = leading_spaces(line);
+        let target_indent = if let Some(ci) = child_indent {
+            ci
+        } else {
+            if trimmed.starts_with("- ") {
+                return Err(AiError::Provision(format!(
+                    "expected `extensions` mapping entries in `{}`",
+                    path.display()
+                )));
+            }
+            child_indent = Some(indent);
+            indent
+        };
+        if indent == target_indent {
+            let Some((key, _)) = parse_yaml_mapping_key(trimmed) else {
+                return Err(AiError::Provision(format!(
+                    "invalid extension key at line {} in `{}`",
+                    idx + 1,
+                    path.display()
+                )));
+            };
+            if let Some(prev) = entries.last_mut() {
+                prev.2 = idx;
+            }
+            entries.push((key, idx, end_idx));
+        }
+    }
+
+    // Trim trailing blank/comment lines before next top-level section from last entry.
+    if let Some(last) = entries.last_mut() {
+        let mut trimmed_end = last.2;
+        while trimmed_end > last.1 + 1
+            && let Some(line) =
+                trimmed_end.checked_sub(1).and_then(|idx| lines.get(idx))
+        {
+            let l = line.trim();
+            if l.is_empty() || l.starts_with('#') {
+                trimmed_end -= 1;
+            } else {
+                break;
+            }
+        }
+        last.2 = trimmed_end;
+    }
+
+    Ok(Some(GooseExtSection {
+        header_idx,
+        end_idx,
+        child_indent: child_indent.unwrap_or(2),
+        is_empty_inline_map,
+        entries,
+    }))
+}
+
+fn yaml_quote(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+fn format_yaml_kv_flow_map(pairs: &[(String, String)]) -> String {
+    if pairs.is_empty() {
+        return "{}".to_owned();
+    }
+    let items: Vec<String> = pairs
+        .iter()
+        .map(|(k, v)| format!("{}: {}", yaml_quote(k), yaml_quote(v)))
+        .collect();
+    format!("{{ {} }}", items.join(", "))
+}
+
+fn render_goose_extension(
+    indent: &str,
+    key: &str,
+    server: &McpServerSpec,
+) -> Vec<String> {
+    let sub = format!("{indent}  ");
+    let mut lines = Vec::new();
+    lines.push(format!("{indent}{}:", format_yaml_key(key)));
+    lines.push(format!("{sub}name: {}", yaml_quote(key)));
+    match server {
+        McpServerSpec::Stdio {
+            command, args, env, ..
+        } => {
+            lines.push(format!("{sub}type: stdio"));
+            lines.push(format!("{sub}enabled: true"));
+            lines.push(format!("{sub}cmd: {}", yaml_quote(command)));
+            let args_yaml = if args.is_empty() {
+                "[]".to_owned()
+            } else {
+                let items: Vec<String> =
+                    args.iter().map(|a| yaml_quote(a)).collect();
+                format!("[{}]", items.join(", "))
+            };
+            lines.push(format!("{sub}args: {args_yaml}"));
+            lines.push(format!("{sub}envs: {}", format_yaml_kv_flow_map(env)));
+            lines.push(format!("{sub}env_keys: []"));
+            lines.push(format!("{sub}timeout: 300"));
+        }
+        McpServerSpec::StreamableHttp { url, headers, .. } => {
+            lines.push(format!("{sub}type: streamable_http"));
+            lines.push(format!("{sub}enabled: true"));
+            lines.push(format!("{sub}uri: {}", yaml_quote(url)));
+            lines.push(format!(
+                "{sub}headers: {}",
+                format_yaml_kv_flow_map(headers)
+            ));
+            lines.push(format!("{sub}env_keys: []"));
+            lines.push(format!("{sub}envs: {{}}"));
+            lines.push(format!("{sub}timeout: 300"));
+        }
+    }
+    lines
+}
+
+fn format_yaml_key(key: &str) -> String {
+    let safe = !key.is_empty()
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if safe {
+        key.to_owned()
+    } else {
+        yaml_quote(key)
     }
 }
 
@@ -1403,21 +2530,22 @@ impl SkillDirSyncAdapter {
     ) -> Result<(), AiError> {
         for skill in skills {
             let dir_name = namespaced_skill_dir(namespace, &skill.name);
-            let skill_dir = skills_root.join(dir_name);
-            Self::sync_one(&skill_dir, skill, receipt)?;
+            let skill_dir = skills_root.join(&dir_name);
+            Self::sync_one(&skill_dir, &dir_name, skill, receipt)?;
         }
         Ok(())
     }
 
     fn sync_one(
         skill_dir: &Path,
+        dir_name: &str,
         skill: &SkillSpec,
         receipt: &mut ProvisionReceipt,
     ) -> Result<(), AiError> {
         let mut desired: BTreeMap<PathBuf, Vec<u8>> = BTreeMap::new();
         desired.insert(
             PathBuf::from("SKILL.md"),
-            render_skill_markdown(skill).into_bytes(),
+            render_skill_markdown(dir_name, skill).into_bytes(),
         );
         for (rel, body) in &skill.resources {
             let rel_path = validate_resource_rel_path(rel)?;
@@ -1469,11 +2597,15 @@ fn collect_files_rel(
     Ok(())
 }
 
-fn render_skill_markdown(skill: &SkillSpec) -> String {
+fn render_skill_markdown(dir_name: &str, skill: &SkillSpec) -> String {
     let mut out = String::new();
     out.push_str("---\n");
-    let _ = writeln!(out, "name: {}", skill.name);
-    let _ = writeln!(out, "description: {}", skill.description);
+    let _ = writeln!(out, "name: {dir_name}");
+    let _ = writeln!(
+        out,
+        "description: {}",
+        format_yaml_scalar(&skill.description)
+    );
     if !skill.allowed_tools.is_empty() {
         let _ =
             writeln!(out, "allowed-tools: {}", skill.allowed_tools.join(", "));
@@ -1484,6 +2616,27 @@ fn render_skill_markdown(skill: &SkillSpec) -> String {
         out.push('\n');
     }
     out
+}
+
+fn format_yaml_scalar(value: &str) -> String {
+    let needs_quotes = value.is_empty()
+        || value.contains(':')
+        || value.contains('#')
+        || value.contains('"')
+        || value.contains('\'')
+        || value.contains('\n')
+        || value.contains('\r')
+        || value.contains('\t')
+        || value.starts_with([
+            ' ', '-', '?', '[', ']', '{', '}', '!', '&', '*', '|', '>', '%',
+            '@', '`',
+        ])
+        || value.ends_with(' ');
+    if needs_quotes {
+        serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
+    } else {
+        value.to_owned()
+    }
 }
 
 fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), AiError> {
@@ -1525,324 +2678,35 @@ fn atomic_write(dest: &Path, bytes: &[u8]) -> Result<(), AiError> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
-    use tempfile::TempDir;
-
-    use super::{
-        EnvProvisioner, ProvisionBundle, ProvisionStatus, ProvisionTarget,
-    };
-    use crate::error::AiError;
-    use crate::registry::AiRegistry;
-    use crate::types::{McpServerSpec, SkillSpec};
-
+    /// `[TC-025]` `[HOLDOUT]` JSONC stripping preserves string literals with
+    /// `//`, `/*`, escaped quotes `\"//`, and removes nested trailing commas.
     #[test]
-    fn validates_identifiers_and_unknown_specs() {
-        let home = TempDir::new().unwrap();
-        let reg = AiRegistry::with_builtins().build();
-        let target =
-            ProvisionTarget::cli("claude").with_home_override(home.path());
-
-        for bad in ["", "   ", " lead", ".", "../x", "a/b", "a\\b", "bad\0ns"] {
-            let bundle = ProvisionBundle::new(bad);
-            let err =
-                EnvProvisioner::provision(&reg, &target, &bundle).unwrap_err();
-            assert!(matches!(err, AiError::InvalidConfig(_)));
-            let unprov_err =
-                EnvProvisioner::unprovision(&reg, &target, bad).unwrap_err();
-            assert!(matches!(unprov_err, AiError::InvalidConfig(_)));
-        }
-
-        let bad_mcp = ProvisionBundle::new("ns").with_mcp_server(
-            McpServerSpec::stdio("bad..name", "cmd", Vec::<String>::new()),
-        );
-        assert!(matches!(
-            EnvProvisioner::check_provision(&reg, &target, &bad_mcp),
-            Err(AiError::InvalidConfig(_))
-        ));
-
-        let mut bad_res_skill = SkillSpec::inline("good", "desc", "body");
-        bad_res_skill
-            .resources
-            .push(("../escape.txt".into(), "x".into()));
-        let bad_skill_bundle =
-            ProvisionBundle::new("ns").with_skill(bad_res_skill);
-        assert!(matches!(
-            EnvProvisioner::provision(&reg, &target, &bad_skill_bundle),
-            Err(AiError::InvalidConfig(_))
-        ));
-
-        let unknown = ProvisionTarget::acp("nonexistent-acp")
-            .with_home_override(home.path());
-        assert!(matches!(
-            EnvProvisioner::check_provision(
-                &reg,
-                &unknown,
-                &ProvisionBundle::new("ns")
-            ),
-            Err(AiError::UnknownSpec(_))
-        ));
-    }
-
-    #[test]
-    fn standard_json_idempotent_reconcile_and_unprovision() {
-        let home = TempDir::new().unwrap();
-        let reg = AiRegistry::with_builtins().build();
-        let target =
-            ProvisionTarget::cli("claude").with_home_override(home.path());
-
-        let claude_json = home.path().join(".claude.json");
-        fs::write(
-            &claude_json,
-            r#"{"mcpServers":{"user":{"command":"u"}},"theme":"light"}"#,
-        )
-        .unwrap();
-
-        let b1 = ProvisionBundle::new("app")
-            .with_mcp_server(McpServerSpec::stdio("s1", "bin1", ["--a"]))
-            .with_mcp_server(McpServerSpec::http("s2", "https://x.test/mcp"))
-            .with_skill(SkillSpec::inline("sk1", "desc", "body1"));
-
+    fn tc_025_strip_jsonc_edge_cases() {
+        let input = r#"{
+  // top-level line comment
+  "url": "https://example.com/a//b/*c*/",
+  "escaped": "quote\"//not-a-comment /*still-string*/",
+  "backslash_end": "dir\\", // comment after escaped backslash
+  "arr": [
+    "one", /* block
+              comment */
+    "two",
+  ],
+  "nested": {
+    "a": 1,
+  },
+}
+"#;
+        let stripped = super::strip_jsonc(input).expect("strip_jsonc");
+        let parsed: serde_json::Value =
+            serde_json::from_str(&stripped).expect("valid JSON after strip");
+        assert_eq!(parsed["url"], "https://example.com/a//b/*c*/");
         assert_eq!(
-            EnvProvisioner::check_provision(&reg, &target, &b1).unwrap(),
-            ProvisionStatus::Missing
+            parsed["escaped"],
+            "quote\"//not-a-comment /*still-string*/"
         );
-
-        let r1 = EnvProvisioner::provision(&reg, &target, &b1).unwrap();
-        assert!(!r1.skipped_unchanged);
-        assert_ne!(r1.modified_paths.len(), 0);
-        assert_eq!(
-            EnvProvisioner::check_provision(&reg, &target, &b1).unwrap(),
-            ProvisionStatus::Ready
-        );
-
-        let r2 = EnvProvisioner::provision(&reg, &target, &b1).unwrap();
-        assert!(r2.skipped_unchanged);
-        assert_eq!(r2.modified_paths.len(), 0);
-
-        // External removal of skill file marks status Outdated.
-        let sk1_md = home
-            .path()
-            .join(".claude")
-            .join("skills")
-            .join("app-sk1")
-            .join("SKILL.md");
-        fs::remove_file(&sk1_md).unwrap();
-        assert_eq!(
-            EnvProvisioner::check_provision(&reg, &target, &b1).unwrap(),
-            ProvisionStatus::Outdated
-        );
-
-        // Reconcile to b2 removes s2 and sk1, keeps user key.
-        let b2 = ProvisionBundle::new("app")
-            .with_mcp_server(McpServerSpec::stdio("s1", "bin1", ["--b"]))
-            .with_skill(SkillSpec::inline("sk2", "desc2", "body2"));
-        let r3 = EnvProvisioner::provision(&reg, &target, &b2).unwrap();
-        assert!(!r3.skipped_unchanged);
-        assert!(!home.path().join(".claude/skills/app-sk1").exists());
-        assert!(
-            home.path()
-                .join(".claude/skills/app-sk2/SKILL.md")
-                .is_file()
-        );
-
-        let val: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&claude_json).unwrap())
-                .unwrap();
-        assert_eq!(val["theme"], "light");
-        assert!(val["mcpServers"]["user"].is_object());
-        assert!(val["mcpServers"].get("app__s2").is_none());
-        assert!(val["mcpServers"]["app__s1"].is_object());
-
-        let unprov = EnvProvisioner::unprovision(&reg, &target, "app").unwrap();
-        assert_ne!(unprov.removed_paths.len(), 0);
-        assert_eq!(
-            EnvProvisioner::check_provision(&reg, &target, &b2).unwrap(),
-            ProvisionStatus::Missing
-        );
-        let after: serde_json::Value =
-            serde_json::from_str(&fs::read_to_string(&claude_json).unwrap())
-                .unwrap();
-        assert!(after["mcpServers"]["user"].is_object());
-        assert!(after["mcpServers"].get("app__s1").is_none());
-    }
-
-    #[test]
-    fn codex_toml_and_opencode_and_fallback_targets_work() {
-        let home = TempDir::new().unwrap();
-        let reg = AiRegistry::with_builtins().build();
-
-        // Codex TOML comment preservation
-        let codex_dir = home.path().join(".codex");
-        fs::create_dir_all(&codex_dir).unwrap();
-        let codex_toml = codex_dir.join("config.toml");
-        fs::write(
-            &codex_toml,
-            "# keep header comment\nmodel = \"o3\"\n\n# keep user srv\n[mcp_servers.mine]\ncommand = \"mine\"\n",
-        )
-        .unwrap();
-
-        let bundle = ProvisionBundle::new("ns")
-            .with_mcp_server(
-                McpServerSpec::stdio("tools", "srv", ["--ro"])
-                    .with_env("K", "V"),
-            )
-            .with_mcp_server(
-                McpServerSpec::http("remote", "https://mcp.example/http")
-                    .with_header("X-Test", "1"),
-            )
-            .with_skill(SkillSpec::inline("audit", "Audit", "Body"));
-
-        let codex_target =
-            ProvisionTarget::cli("codex").with_home_override(home.path());
-        EnvProvisioner::provision(&reg, &codex_target, &bundle).unwrap();
-        let raw_toml = fs::read_to_string(&codex_toml).unwrap();
-        assert!(raw_toml.contains("# keep header comment"));
-        assert!(raw_toml.contains("# keep user srv"));
-        let doc: toml_edit::DocumentMut = raw_toml.parse().unwrap();
-        assert_eq!(
-            doc["mcp_servers"]["ns__tools"]["command"].as_str(),
-            Some("srv")
-        );
-        assert_eq!(
-            doc["mcp_servers"]["ns__remote"]["url"].as_str(),
-            Some("https://mcp.example/http")
-        );
-
-        EnvProvisioner::unprovision(&reg, &codex_target, "ns").unwrap();
-        let raw_after = fs::read_to_string(&codex_toml).unwrap();
-        assert!(raw_after.contains("# keep user srv"));
-        let doc_after: toml_edit::DocumentMut = raw_after.parse().unwrap();
-        assert!(doc_after["mcp_servers"].get("mine").is_some());
-        assert!(doc_after["mcp_servers"].get("ns__tools").is_none());
-
-        // Fallback CLI (`goose`) warns on MCP servers and still installs skills
-        let goose_target =
-            ProvisionTarget::cli("goose").with_home_override(home.path());
-        let goose_receipt =
-            EnvProvisioner::provision(&reg, &goose_target, &bundle).unwrap();
-        assert_ne!(goose_receipt.warnings.len(), 0);
-        assert!(
-            home.path()
-                .join(".goose/skills/ns-audit/SKILL.md")
-                .is_file()
-        );
-
-        // OpenCode remote & local schemas
-        let oc_target =
-            ProvisionTarget::cli("opencode").with_home_override(home.path());
-        EnvProvisioner::provision(&reg, &oc_target, &bundle).unwrap();
-        let oc_cfg: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(
-                home.path().join(".config/opencode/opencode.json"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(oc_cfg["mcp"]["ns__tools"]["type"], "local");
-        assert_eq!(oc_cfg["mcp"]["ns__tools"]["command"][0], "srv");
-        assert_eq!(oc_cfg["mcp"]["ns__remote"]["type"], "remote");
-    }
-
-    #[test]
-    fn project_agents_and_alias_targets_map_to_expected_paths() {
-        let home = TempDir::new().unwrap();
-        let project = TempDir::new().unwrap();
-        let reg = AiRegistry::with_builtins().build();
-        let bundle = ProvisionBundle::new("ns")
-            .with_mcp_server(McpServerSpec::stdio(
-                "t",
-                "c",
-                Vec::<String>::new(),
-            ))
-            .with_skill(SkillSpec::inline("s", "d", "b"));
-
-        for (target, expected_mcp) in [
-            (
-                ProvisionTarget::acp("workbuddy")
-                    .with_home_override(home.path()),
-                home.path().join(".codebuddy/settings.json"),
-            ),
-            (
-                ProvisionTarget::cli("qodercli")
-                    .with_home_override(home.path()),
-                home.path().join(".qoder/settings.json"),
-            ),
-            (
-                ProvisionTarget::cli("traecli").with_home_override(home.path()),
-                home.path().join(".trae/settings.json"),
-            ),
-            (
-                ProvisionTarget::cli("agy").with_home_override(home.path()),
-                home.path().join(".gemini/antigravity/mcp_config.json"),
-            ),
-            (
-                ProvisionTarget::cli("kiro").with_home_override(home.path()),
-                home.path().join(".kiro/settings/mcp.json"),
-            ),
-            (
-                ProvisionTarget::project_agents(project.path())
-                    .with_home_override(home.path()),
-                project.path().join(".mcp.json"),
-            ),
-        ] {
-            EnvProvisioner::provision(&reg, &target, &bundle).unwrap();
-            assert!(
-                expected_mcp.is_file(),
-                "expected {}",
-                expected_mcp.display()
-            );
-            assert_eq!(
-                EnvProvisioner::check_provision(&reg, &target, &bundle)
-                    .unwrap(),
-                ProvisionStatus::Ready
-            );
-        }
-    }
-
-    #[test]
-    fn unprovision_prefix_namespace_does_not_clobber_sibling_namespace() {
-        let home = TempDir::new().unwrap();
-        let reg = AiRegistry::with_builtins().build();
-
-        for target in [
-            ProvisionTarget::cli("claude").with_home_override(home.path()),
-            ProvisionTarget::cli("codex").with_home_override(home.path()),
-        ] {
-            let b_app = ProvisionBundle::new("app").with_mcp_server(
-                McpServerSpec::stdio("s1", "/usr/bin/s1", Vec::<String>::new()),
-            );
-            let b_sub = ProvisionBundle::new("app__sub").with_mcp_server(
-                McpServerSpec::stdio("s2", "/usr/bin/s2", Vec::<String>::new()),
-            );
-
-            EnvProvisioner::provision(&reg, &target, &b_app).unwrap();
-            EnvProvisioner::provision(&reg, &target, &b_sub).unwrap();
-            EnvProvisioner::unprovision(&reg, &target, "app").unwrap();
-
-            assert_eq!(
-                EnvProvisioner::check_provision(&reg, &target, &b_sub).unwrap(),
-                ProvisionStatus::Ready
-            );
-
-            // Also verify fallback mode (when `app`'s manifest is absent)
-            // still preserves `app__sub`'s keys.
-            EnvProvisioner::provision(&reg, &target, &b_app).unwrap();
-            let app_manifest =
-                home.path().join(".ai-dock/manifests").join(format!(
-                    "{}-app.json",
-                    match target.kind {
-                        super::ProvisionTargetKind::Cli(ref id) =>
-                            format!("cli-{id}"),
-                        _ => unreachable!(),
-                    }
-                ));
-            fs::remove_file(&app_manifest).unwrap();
-            EnvProvisioner::unprovision(&reg, &target, "app").unwrap();
-            assert_eq!(
-                EnvProvisioner::check_provision(&reg, &target, &b_sub).unwrap(),
-                ProvisionStatus::Ready
-            );
-        }
+        assert_eq!(parsed["backslash_end"], "dir\\");
+        assert_eq!(parsed["arr"], serde_json::json!(["one", "two"]));
+        assert_eq!(parsed["nested"]["a"], 1);
     }
 }

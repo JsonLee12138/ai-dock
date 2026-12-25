@@ -7,7 +7,7 @@ use crate::error::AiError;
 
 /// Normalized HTTP endpoints derived from an [`ApiProtocol`] and base URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct NormalizedEndpoints {
+pub(super) struct NormalizedEndpoints {
     pub protocol: ApiProtocol,
     pub origin_url: String,
     pub sdk_base_url: String,
@@ -61,28 +61,9 @@ fn strip_gemini_model_action(path: &str) -> Option<&str> {
     None
 }
 
-/// Normalizes a user-supplied or preset base URL for `protocol` and enforces
-/// `https://` unless the host is loopback or `allow_insecure_http` is set.
-#[allow(
-    dead_code,
-    reason = "used by unit tests and general callers without preset context"
-)]
-pub fn normalize_endpoints(
-    protocol: ApiProtocol,
-    raw_base_url: Option<&str>,
-    allow_insecure_http: bool,
-) -> Result<NormalizedEndpoints, AiError> {
-    normalize_endpoints_for_preset(
-        "",
-        protocol,
-        raw_base_url,
-        allow_insecure_http,
-    )
-}
-
 /// Normalizes a user-supplied or preset base URL with preset-specific rules
 /// (for example, auto-appending `/v1` on Ollama URLs without a path).
-pub fn normalize_endpoints_for_preset(
+pub(super) fn normalize_endpoints_for_preset(
     preset_id: &str,
     protocol: ApiProtocol,
     raw_base_url: Option<&str>,
@@ -262,13 +243,14 @@ pub fn normalize_endpoints_for_preset(
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_endpoints, normalize_endpoints_for_preset};
+    use super::normalize_endpoints_for_preset;
     use crate::api_preset::ApiProtocol;
     use crate::error::AiError;
 
     #[test]
     fn normalizes_openai_anthropic_and_gemini_suffixes() {
-        let oai = normalize_endpoints(
+        let oai = normalize_endpoints_for_preset(
+            "",
             ApiProtocol::OpenAi,
             Some("https://gateway.example.com/v1/chat/completions/"),
             false,
@@ -283,7 +265,8 @@ mod tests {
         assert!(oai.is_https);
         assert!(!oai.is_loopback);
 
-        let ant = normalize_endpoints(
+        let ant = normalize_endpoints_for_preset(
+            "",
             ApiProtocol::Anthropic,
             Some("https://api.anthropic.com/v1/messages"),
             false,
@@ -293,7 +276,8 @@ mod tests {
         assert_eq!(ant.models_url, "https://api.anthropic.com/v1/models");
         assert!(ant.is_official_anthropic);
 
-        let gem = normalize_endpoints(
+        let gem = normalize_endpoints_for_preset(
+            "",
             ApiProtocol::Gemini,
             Some("https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent"),
             false,
@@ -311,7 +295,8 @@ mod tests {
 
     #[test]
     fn enforces_https_except_loopback_or_explicit_opt_in_and_rejects_creds() {
-        let err = normalize_endpoints(
+        let err = normalize_endpoints_for_preset(
+            "",
             ApiProtocol::OpenAi,
             Some("http://llm.example.com/v1"),
             false,
@@ -319,7 +304,8 @@ mod tests {
         .unwrap_err();
         assert!(matches!(err, AiError::InsecureEndpoint(_)));
 
-        let allowed = normalize_endpoints(
+        let allowed = normalize_endpoints_for_preset(
+            "",
             ApiProtocol::OpenAi,
             Some("http://llm.example.com/v1"),
             true,
@@ -327,7 +313,8 @@ mod tests {
         .unwrap();
         assert!(!allowed.is_https);
 
-        let loopback = normalize_endpoints(
+        let loopback = normalize_endpoints_for_preset(
+            "",
             ApiProtocol::OpenAi,
             Some("http://127.0.0.1:11434/v1"),
             false,
@@ -335,7 +322,8 @@ mod tests {
         .unwrap();
         assert!(loopback.is_loopback);
 
-        let cred_err = normalize_endpoints(
+        let cred_err = normalize_endpoints_for_preset(
+            "",
             ApiProtocol::OpenAi,
             Some("https://user:secret@api.openai.com/v1"),
             false,
